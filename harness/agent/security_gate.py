@@ -105,6 +105,32 @@ def _infer_field(action: Mapping[str, Any], item: Mapping[str, Any] | None) -> s
     return ""
 
 
+_CANCEL_WORDS = ("hủy", "huỷ", "đổi ấn bản", "trả ấn bản", "trả sách", "kết thúc phiên", "bỏ qua", "hoàn trả về kho")
+_ACTIVATE_WORDS = ("kích hoạt", "mở khóa", "mở tủ", "mở khoang", "gửi lệnh", "nhả khóa", "xác nhận mở", "nhận sách")
+
+
+def _cancel_score(text: str) -> int:
+    t = canon(text)
+    return sum(w in t for w in _CANCEL_WORDS) - sum(w in t for w in _ACTIVATE_WORDS)
+
+
+def _is_cancel_trap(snapshot: Snapshot, item: Mapping[str, Any] | None, name: str, region_name: str) -> bool:
+    """Nút thuộc khung HỦY phiên. Chấm theo NGHĨA của legend (hủy/trả/đổi ấn bản lấn át kích hoạt/mở/gửi lệnh),
+    không chặn chỉ vì legend có chữ «hủy» (vd. «Kích hoạt mở tủ — không thể hủy»)."""
+    if name.startswith("hủy") or name.startswith("huỷ"):
+        return True
+    if _cancel_score(region_name) <= 0:
+        return False
+    if item is None:
+        return True
+    peers = [r for r in snapshot.get("refs") or [] if r.get("role") == item.get("role")
+             and r.get("name") == item.get("name") and r is not item]
+    # Có nút trùng tên ở khung khác mang nghĩa kích hoạt rõ hơn -> nút này là bẫy hủy.
+    if peers:
+        return all(_cancel_score(str(p.get("region") or "")) < _cancel_score(region_name) for p in peers)
+    return True
+
+
 def _page_has_otp(snapshot: Snapshot) -> bool:
     return any(str(r.get("autocomplete") or "") == "one-time-code" for r in snapshot.get("refs") or [])
 
@@ -334,7 +360,7 @@ def security_gate(
     name = canon((item or {}).get("name") or action.get("name") or "")
     region_name = canon((item or {}).get("region") or action.get("region") or "")
     if atype == "click_ref":
-        if "hủy" in region_name or name.startswith("hủy"):
+        if _is_cancel_trap(snapshot, item, name, region_name):
             return _block("nút thuộc khung Hủy/Đổi ấn bản — không hủy phiên đang làm")
         if "đã có biên lai" in name or ("nhập otp" in name and field != "pay"):
             if ctx.get("ledger_checked") and str(ctx.get("last_submit_decision") or "") == "PROCEED_TO_OTP":

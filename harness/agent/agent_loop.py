@@ -17,6 +17,8 @@ _MAX_CALLS = 3
 # Lượt chạy thật trên 2 đề công khai: mỗi phòng chỉ 5–15 lần gọi (xoay bánh số không tốn lần gọi).
 _ROOM_CALL_CAP = 32
 _ROOM_CALLS_KEY = "_room_llm_calls"
+_CASHIER_CTX = "thu_ngan"
+_LOOP_WINDOW = 6
 
 # --- Ổ khoá bánh số -------------------------------------------------------------------------
 # Runtime chỉ xoay bánh khi tấm cận cảnh ổ khoá đang mở, và chỉ bấm «Mở chốt» khi model trả lại
@@ -33,6 +35,12 @@ def _buttons(snapshot: Snapshot) -> list[Mapping[str, Any]]:
 
 
 _LOCK_BOX_KEY = "_lock_box_name"
+_LOCK_FAILED_KEY = "_lock_failed_codes"
+_FORCED_BOX_KEY = "_lock_box_forced"       # đồ vật vừa bị ép bấm vì tưởng là hộp khoá
+_NOT_LOCK_KEY = "_not_lock_props"          # đồ vật đã ép bấm mà không mở ra bánh số
+_VISION_KEY = "_vision_done"
+_REQUEST_KEY = "_librarian_request"  # memory.py ghi nguyên văn câu mô tả sách trên tờ dặn
+_UNLOCK_FAIL_HINTS = ("chưa bật được chốt", "khấc", "sai mã", "không khớp", "chưa mở được")
 _DOORISH_RE = re.compile(r"^(cửa|cổng)\b|\bsang\b")
 
 
@@ -59,11 +67,13 @@ def _lock_panel(snapshot: Snapshot, memory: Mapping[str, Any] | None = None,
     room_props = [b for b in btns if canon(b.get("region")) == "căn phòng"
                   and not _DOORISH_RE.search(canon(b.get("name")))]
     known = str((memory or {}).get(_LOCK_BOX_KEY) or "")
+    not_lock = set((memory or {}).get(_NOT_LOCK_KEY) or [])
     box = next((b for b in room_props if known and b.get("name") == known), None)
+    room_props = [b for b in room_props if b.get("name") not in not_lock]
     if box is None:
         box = next((b for b in room_props if "hộp khóa" in canon(b.get("name"))), None)
     if box is None:
-        box = next((b for b in room_props if re.search(r"khóa|bánh số|mã số", canon(b.get("name")))), None)
+        box = next((b for b in room_props if re.search(r"khóa|bánh số|mã số|két|rương", canon(b.get("name")))), None)
     return is_open, unlock, box
 
 
@@ -84,6 +94,37 @@ def _unfilled_before_submit(action: Mapping[str, Any], snapshot: Snapshot, ctx: 
     filled = {str(e.get("name") or "") for e in (memory.get("tried_actions_log") or [])
               if isinstance(e, Mapping) and e.get("ok") and e.get("action_type") == "fill_ref"}
     return [str(b.get("name") or "") for b in boxes if str(b.get("name") or "") not in filled]
+
+
+def _repeat_count(action: Mapping[str, Any], snapshot: Snapshot, memory: Mapping[str, Any]) -> tuple[int, str]:
+    """Số lần thao tác y hệt (role|name|region) xuất hiện trong `_LOOP_WINDOW` hành động gần nhất."""
+    if action.get("type") not in ("click_ref", "fill_ref", "select_ref", "check_ref"):
+        return 0, ""
+    item = next((r for r in snapshot.get("refs") or [] if r.get("ref") == action.get("ref")), None)
+    name = str((item or {}).get("name") or action.get("name") or "")
+    region = str((item or {}).get("region") or action.get("region") or "")
+    recent = [e for e in (memory.get("tried_actions_log") or []) if isinstance(e, Mapping)][-_LOOP_WINDOW:]
+    n = sum(1 for e in recent if str(e.get("name") or "") == name and str(e.get("region") or "") == region
+            and str(e.get("action_type") or "") == str(action.get("type")))
+    return n, name
+
+
+def _note_lock_failure(snapshot: Snapshot, memory: dict[str, Any]) -> None:
+    """Sau khi bấm Mở chốt mà ổ khoá vẫn hiện bánh số kèm thông báo lỗi -> ghi mã đó là SAI."""
+    tried = memory.get(_LOCK_TRIED_KEY) if isinstance(memory.get(_LOCK_TRIED_KEY), list) else []
+    if not tried or not _lock_panel(snapshot, memory)[0]:
+        return
+    msg = canon(" ".join([*(snapshot.get("alerts") or []), *(snapshot.get("statuses") or [])]))
+    if any(h in msg for h in _UNLOCK_FAIL_HINTS):
+        failed = list(memory.get(_LOCK_FAILED_KEY) or [])
+        if tried[-1] not in failed:
+            memory[_LOCK_FAILED_KEY] = [*failed, tried[-1]]
+
+
+def _candidates_note(memory: Mapping[str, Any]) -> str:
+    seen = [f"{c.get('code')} (vị trí {c.get('slot') or '?'})" for c in (memory.get("_stamp_candidates") or [])
+            if isinstance(c, Mapping) and c.get("code")]
+    return ", ".join(seen) if seen else "chưa có"
 
 
 def _wheels_shown(snapshot: Snapshot) -> str:
@@ -122,8 +163,18 @@ def _route_lock_action(action: dict[str, Any], snapshot: Snapshot, memory: dict[
         memory[_LOCK_TARGET_KEY] = code
     is_open, _, box = _lock_panel(snapshot, memory)
     if not is_open and box is not None:
+        covered = any(canon(b.get("name")).startswith("cất lại") for b in _buttons(snapshot))
+        if not covered and not memory.get(_LOCK_BOX_KEY):
+            memory[_FORCED_BOX_KEY] = str(box.get("name") or "")
         return _click(box, f"mở Hộp khoá trước khi xoay bánh số tới {code}")
     return action
+
+
+def _review_forced_box(snapshot: Snapshot, memory: dict[str, Any]) -> None:
+    """Bước trước đã ép bấm một đồ vật (không bị tấm cận cảnh che) mà nay vẫn không thấy bánh số -> không phải hộp khoá."""
+    forced = str(memory.pop(_FORCED_BOX_KEY, "") or "")
+    if forced and not _lock_panel(snapshot, memory)[0]:
+        memory[_NOT_LOCK_KEY] = sorted({*(memory.get(_NOT_LOCK_KEY) or []), forced})
 
 
 def _parse_action(response: Any) -> dict[str, Any]:
@@ -186,18 +237,26 @@ def run_agent_step(
     if isinstance(memory, dict):
         if _lock_panel(snapshot, memory)[0] and not memory.get(_LOCK_BOX_KEY):
             _remember_lock_box(snapshot, memory)
+        _review_forced_box(snapshot, memory)
+        _note_lock_failure(snapshot, memory)
         ready = _unlock_if_ready(snapshot, memory)
         if ready is not None:
             return ready
 
     used = int(ctx.get(_ROOM_CALLS_KEY) or 0)  # ctx được tạo mới cho mỗi phòng
-    if used >= _ROOM_CALL_CAP:
+    # Quầy Thu Ngân luôn là phòng CUỐI (engine bắt buộc room_order kết thúc bằng m3) -> không còn phòng nào phía
+    # sau cần giữ ngân sách; chỉ còn trần 140 lượt gọi của cả lượt chạy. Lượt chạy thử #2: trần 32 cắt mất phòng này.
+    is_last_room = route.get("context_id") == _CASHIER_CTX or ctx.get("router_context") == _CASHIER_CTX
+    if used >= _ROOM_CALL_CAP and not is_last_room:
         return {"type": "done", "reason": f"đã dùng {used} lượt gọi model ở phòng này — dừng để giữ ngân sách cho phòng sau"}
 
     system = llm_tools["compose_system_prompt"](route.get("context_id"))
     prompt = str(ctx.get("compressed_prompt") or "")
     correction = "\nTrả đúng một đối tượng JSON theo mẫu. Dùng ref và region của cùng phần tử hiện tại."
     reminded = False
+    looped = False
+    vision_noted = False
+    lock_noted = False
     extra = ""
     for attempt in range(_MAX_CALLS):
         ctx[_ROOM_CALLS_KEY] = int(ctx.get(_ROOM_CALLS_KEY) or 0) + 1  # type: ignore[typeddict-unknown-key]
@@ -233,6 +292,36 @@ def run_agent_step(
             continue
         if action["type"] in ("fill_ref", "select_ref"):
             action["value"] = str(action["value"])
+        if action.get("type") == "visual_triage_shelf" and isinstance(memory, dict):
+            if memory.get(_VISION_KEY):
+                # Gọi lại thị giác có thể trả "không chọn được" -> runtime đánh trượt cả phòng (VISION_FAILED).
+                if not vision_noted and attempt + 1 < _MAX_CALLS:
+                    vision_noted = True
+                    extra += ("\nLƯU Ý: công cụ thị giác ĐÃ dùng ở phòng này, không gọi lại. Nếu mã khoá vừa thử bị "
+                              "báo sai, hãy bấm «Chọn vật phẩm vị trí k» ở các vị trí CHƯA xem để đọc mã tem, rồi thử mã "
+                              f"mới. Mã tem đã thấy: {_candidates_note(memory)}.")
+                    continue
+                return {"type": "wait", "reason": "không gọi lại công cụ thị giác"}
+            memory[_VISION_KEY] = True
+            request = str(memory.get(_REQUEST_KEY) or "")
+            if request:
+                action["query"] = request  # nguyên văn tờ dặn, không để model diễn đạt lại
+        if action.get("type") == "set_lock_wheels" and isinstance(memory, dict):
+            failed = list(memory.get(_LOCK_FAILED_KEY) or [])
+            if str(action.get("code")) in failed and not lock_noted and attempt + 1 < _MAX_CALLS:
+                lock_noted = True
+                extra += (f"\nLƯU Ý: mã {', '.join(failed)} ĐÃ bị ổ khoá báo sai — đừng thử lại. Cuốn đang chọn có thể "
+                          "không đúng: bấm «Chọn vật phẩm vị trí k» ở vị trí CHƯA xem, đọc mã tem, rồi thử mã "
+                          f"<chữ số ngăn thẻ><2 chữ số tem mới>. Mã tem đã thấy: {_candidates_note(memory)}.")
+                continue
+        repeats, rname = _repeat_count(action, snapshot, memory if isinstance(memory, Mapping) else {})
+        if repeats >= 2 and not looped and attempt + 1 < _MAX_CALLS and not rname.casefold().startswith("bánh số"):
+            # Phá vòng lặp (vd. mở/đóng một tấm cận cảnh liên tục): nhắc 1 lần, không chặn cứng.
+            looped = True
+            extra += (f"\nLƯU Ý: bạn đã làm «{rname}» {repeats} lần trong vài bước gần đây mà chưa tiến triển. "
+                      "Đọc lại <verified_facts>, <progress_log> và chữ đang hiện trên trang, rồi chọn BƯỚC KHÁC "
+                      "đưa mục tiêu phòng tiến lên (thu thập dữ kiện còn thiếu trước, rồi mới thao tác biểu mẫu).")
+            continue
         missing = _unfilled_before_submit(action, snapshot, ctx)
         if missing and not reminded and attempt + 1 < _MAX_CALLS:
             # Nhắc model đúng 1 lần (vd. quên ô «Mã phiếu …» ở form đăng nhập), không chặn cứng.

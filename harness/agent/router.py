@@ -34,6 +34,11 @@ MODEL_STRONG = "gemini-3.8-flash"
 # Ước tính chi phí lượt chạy vẫn dưới 1.2 x T0; trần 32 lượt gọi/phòng giữ chi phí xấu nhất dưới cầu chì của budget.json.
 MODEL_REASONING = "gemini-3.5-flash-lite"
 STRONG_MIN_BUDGET_USD = 0.12        # chỉ nâng lên model mạnh khi còn đủ tiền
+# Buồng Khí Áp (đối chiếu quy chế) & phòng KHÔNG nhận ra (dấu hiệu đề đổi tên đồ vật) kẹt ở cả 2 lượt chạy thử đề ẩn,
+# kể cả với model tầm trung -> dùng model mạnh ngay từ đầu, miễn còn đủ ngân sách cho các phòng sau.
+STRONG_FIRST_MIN_BUDGET_USD = 0.18
+STUCK_ROOM_CALLS = 14               # phòng đã tốn chừng này lượt gọi mà chưa xong -> coi là đang kẹt
+ROOM_CALLS_KEY = "_room_llm_calls"  # do agent_loop đếm trong ctx (ctx sống trong 1 phòng)
 
 ROOM_KEY = "router_context"          # khóa nhớ bối cảnh trong ctx (chỉ sống trong 1 phòng)
 MIN_ROOM_SCORE = 2                   # dưới ngưỡng này → không chắc → context_id=None (nạp trọn SKILL.md)
@@ -191,6 +196,10 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
         if low_budget:
             return _route(cheap, "low", context_id, visual, f"ngân sách còn thấp ({float(budget):.3f} USD) → model rẻ nhất")
         rich = not isinstance(budget, (int, float)) or float(budget) >= STRONG_MIN_BUDGET_USD
+        stuck = int(ctx.get(ROOM_CALLS_KEY) or 0) >= STUCK_ROOM_CALLS  # type: ignore[arg-type]
+        if stuck and rich:
+            return _route(MODEL_STRONG, "medium", context_id, visual,
+                          f"phòng đang kẹt ({int(ctx.get(ROOM_CALLS_KEY) or 0)} lượt gọi) → nâng model mạnh")  # type: ignore[arg-type]
         if (failures >= 2 or upgrade) and rich:
             return _route(MODEL_STRONG, "medium", context_id, visual,
                           f"nâng bậc: lỗi liên tiếp={failures}, xin nâng bậc={upgrade}")
@@ -200,7 +209,12 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
         if _is_high_risk(snapshot, ctx, context_id):
             return _route(MODEL_HIGH_RISK, "low", context_id, visual,
                           "bước nhạy cảm (cảnh báo / sau thanh toán / xác thực chủ thẻ / trường lỗi)")
-        if context_id in (CTX_CHAMBER, CTX_SHELF) or context_id is None:
+        roomy = not isinstance(budget, (int, float)) or float(budget) >= STRONG_FIRST_MIN_BUDGET_USD
+        if (context_id == CTX_CHAMBER or context_id is None) and roomy:
+            return _route(MODEL_STRONG, "low", context_id, visual,
+                          "phòng suy luận quy chế / phòng lạ (đồ vật đổi tên) → model mạnh"
+                          + (" + công cụ thị giác kệ ảnh" if visual else ""))
+        if context_id in (CTX_CHAMBER, CTX_SHELF, CTX_CASHIER) or context_id is None:
             return _route(MODEL_REASONING, "low", context_id, visual,
                           "phòng cần suy luận / phòng lạ (đồ vật đổi tên) → model tầm trung"
                           + (" + công cụ thị giác kệ ảnh" if visual else ""))

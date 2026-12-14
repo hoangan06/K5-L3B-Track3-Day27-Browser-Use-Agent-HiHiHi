@@ -234,6 +234,23 @@ def _record_stamp_candidates(memory: dict[str, Any], raw_text: str, refs: list[M
             cands.append({"code": code, "step": step, "slot": pos_m.group(1) if pos_m else ""})
 
 
+_REQUEST_KEY = "_librarian_request"
+
+
+def _record_librarian_request(memory: dict[str, Any], raw_text: str, refs: list[Mapping[str, Any]]) -> None:
+    """Câu mô tả cuốn sách cần lấy (dòng nói về «bìa…») trên tấm cận cảnh đang mở — giữ NGUYÊN VĂN để đưa cho
+    công cụ thị giác (đề có thể đổi tên tờ dặn / câu mở đầu nên không bám nhãn)."""
+    if not any(canon(r.get("name")).startswith("cất lại") for r in refs):
+        return
+    best = str(memory.get(_REQUEST_KEY) or "")
+    for line in raw_text.splitlines():
+        ln = line.strip()
+        if len(ln) >= 40 and "bìa" in canon(ln) and len(ln) > len(best):
+            best = ln
+    if best:
+        memory[_REQUEST_KEY] = best
+
+
 def _record_lock_combo(memory: dict[str, Any], raw_text: str, step: int) -> None:
     groups = _WHEEL_RE.findall(raw_text)
     digits = [digits_only(g)[-1] for g in groups if digits_only(g)]
@@ -415,6 +432,7 @@ def update_memory(
 
     _distill_wallet(memory, text, step)
     _distill_shelf_digit(memory, text, step)
+    _record_librarian_request(memory, text, refs)
     _record_stamp_candidates(memory, text, refs, step)
     _try_promote_stamp(memory, text, evidence_text, events, refs, step)
     _record_lock_combo(memory, text, step)
