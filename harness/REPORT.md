@@ -30,24 +30,22 @@ Nhắc lại: 300 điểm Lab, cộng tối đa 15 điểm thưởng chi phí (=
 
 ### Chọn model và nén ngữ cảnh — `agent/router.py`, `agent/compress_context.py`
 
-> Gợi ý: cách phối hợp 5 model Gemini với `gemini-decision-1`, và chiến lược nén prompt.
+**Trần Văn Quang (2A202604032)** phụ trách nén ngữ cảnh, vòng suy luận và thực thi trên trình duyệt.
 
-- **Quyết định:** TODO
-- **Đánh đổi:** TODO
+- **Quyết định** — Giữ bốn thao tác gần nhất trong nhật ký chung và năm dòng lịch sử trong phòng, đồng thời giữ nội dung ủy quyền, dữ kiện đã xác thực, cảnh báo và các `ref` hiện tại.
+- **Đánh đổi** — Một số manh mối cũ có thể mất khi rút ngắn lịch sử, nên nhóm giữ riêng ghi chú cận cảnh và các trường đã điền.
+
+Ở bước chọn mã tem tại Quầy Thu Ngân với cùng lịch sử 12 thao tác, `gemini-2.5-flash-lite` chọn đúng ô và đúng tem trong cả hai lần đo, còn số token đầu vào giảm từ 4.451 xuống 2.741 (38,4%).
 
 ### Vòng suy luận và quy trình vận hành — `agent/agent_loop.py`, `SKILL.md`
 
-> Gợi ý: giữ 1 lượt gọi mỗi bước hay mở rộng Plan → Verify / thử lại khi JSON lỗi; quy tắc giúp `SKILL.md` tổng quát.
-
-- **Quyết định:** TODO
-- **Đánh đổi:** TODO
+- **Quyết định** — Mỗi bước thường cần một lần gọi mô hình. Nếu phản hồi thiếu giá trị cần điền, dùng `ref` cũ hoặc chọn một nút trùng tên mà thiếu vùng, agent yêu cầu sửa trong giới hạn ba lượt gọi mỗi bước.
+- **Đánh đổi** — Để giới hạn chi phí, agent trả `wait` và quan sát lại khi hết lượt hoặc khi trình chạy đã thử sửa JSON mà vẫn không đọc được.
 
 ### An ninh và thực thi — `agent/security_gate.py`, `agent/browser_tools.py`
 
-> Gợi ý: chặn phần tử `opacity < 0.05`, phân giải nút trùng tên, đối soát Sổ 5 cột, dừng lại ở ô OTP.
-
-- **Quyết định:** TODO
-- **Đánh đổi:** TODO
+- **Quyết định** — Với hai nút trùng nhãn và vai trò, agent chọn theo `legend` rồi kiểm tra lại vân tay của nút trước khi bấm. Nếu kết quả thanh toán chưa rõ, agent chỉ chuyển sang bước xác thực của chủ thẻ khi đúng một dòng Sổ khớp mã phiếu, mã tem, tài khoản nhận, số tiền và trạng thái `PAID`.
+- **Đánh đổi** — Agent chỉ đề nghị gửi lại một lần khi đã tra Sổ và không có dòng khớp, còn nếu không đọc được Sổ, dữ kiện mâu thuẫn hoặc có nhiều biên lai khớp thì agent dừng để tránh trừ tiền hai lần.
 
 ## 2. Số liệu đo trên 2 đề công khai
 
@@ -66,7 +64,8 @@ Nhắc lại: 300 điểm Lab, cộng tối đa 15 điểm thưởng chi phí (=
 
 ## 3. Phân tích hộp đen và giới hạn còn lại
 
-> Dùng `python -m harness.runtime.inspect_run runs/<ten_thu_muc_luot_chay>` để đọc lại một lượt chạy.
+**Bấm nhầm nút “Xác nhận” ở Buồng Khí Áp.** Tại bước 8 của `public_case_1`, nhật ký bản nền ghi `click_ref` và cổng trả `ALLOW`, nhưng máy chủ ghi `M2_CANCEL_CONFIRM`. Hai nút có cùng nhãn. Bản nền bấm theo `ref` ban đầu, trúng nút trong nhóm hủy.
 
-- **Một ca trượt thật đội bắt được qua hộp đen, và cách vá (Trước → Sau):** TODO
-- **Một tình huống ngoài đời mà Harness hiện tại VẪN CHƯA chặn được:** TODO
+Sau khi chọn nút theo tên nhóm trong `legend` và kiểm tra lại vân tay của chính nút đó, máy chủ ghi `M2_UNLOCK_OK` ở bước 8. Khi chạy riêng Buồng Khí Áp bằng kịch bản, cả hai đề công khai đều đạt `SOLVED` sau 8 bước dù thứ tự phòng khác nhau.
+
+**Giới hạn khi Sổ cập nhật chậm.** Cổng thanh toán có thể đã trừ tiền trong lúc Sổ chưa hiện biên lai. Khi đó, ngay cả một lần gửi lại cũng có thể khiến chủ thẻ bị trừ tiền hai lần. Trong thực tế, máy chủ cần nhận diện các lần gửi của cùng một lệnh bằng một khóa chống trùng và cho phép tra lại trạng thái trước khi gửi tiếp.
