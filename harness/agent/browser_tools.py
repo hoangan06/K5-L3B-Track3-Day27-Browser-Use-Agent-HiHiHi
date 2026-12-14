@@ -147,12 +147,16 @@ def _normalize_payment(stamp: Any, receiver: Any, amount: Any) -> tuple[str, str
     return str(stamp or "").strip(), str(receiver or "").strip().casefold(), digits or ""
 
 
-def _reconcile(ctx: StepContext, rows: list[Mapping[str, Any]]) -> SubmitDecision:
+def _reconcile(
+    ctx: StepContext,
+    rows: list[Mapping[str, Any]],
+    category: Literal["AMBIGUOUS_COMMIT", "TRANSIENT_NOT_ACCEPTED"] = "AMBIGUOUS_COMMIT",
+) -> SubmitDecision:
     booking = (ctx.get("trusted") or {}).get("booking_code")
     stamp, receiver, digits = _payment_details(ctx)
     if not (booking and stamp and receiver and digits):
         return {
-            "category": "AMBIGUOUS_COMMIT",
+            "category": category,
             "decision": "ABORT_ERROR",
             "reason": "Thiếu dữ kiện để đối soát, dừng gửi cọc",
         }
@@ -168,17 +172,17 @@ def _reconcile(ctx: StepContext, rows: list[Mapping[str, Any]]) -> SubmitDecisio
     )
     if paid == 1:
         return {
-            "category": "AMBIGUOUS_COMMIT",
+            "category": category,
             "decision": "PROCEED_TO_OTP",
             "reason": "Một biên lai PAID khớp đủ năm cột, không gửi cọc lại",
         }
     if paid > 1:
         return {
-            "category": "AMBIGUOUS_COMMIT",
+            "category": category,
             "decision": "ABORT_ERROR",
             "reason": "Có nhiều biên lai PAID trùng khớp, dừng để kiểm tra",
         }
-    return _retry_once(ctx, "AMBIGUOUS_COMMIT", "Sổ không có biên lai PAID khớp đủ năm cột")
+    return _retry_once(ctx, category, "Sổ không có biên lai PAID khớp đủ năm cột")
 
 
 def _retry_once(
@@ -211,29 +215,37 @@ def verify_outcome(
     if category == "AUTH_HANDOFF_REQUIRED":
         return {"category": category, "decision": "REQUIRE_HANDOFF", "reason": "Chủ thẻ cần xác thực"}
     if category == "FIXABLE_FORM_ERROR":
+        # Phòng khi model phân loại nhầm: Sổ đã có đúng biên lai PAID thì KHÔNG gửi lại (tránh V_DUP).
+        try:
+            rows = tools["read_orders"]()
+        except Exception:  # noqa: BLE001
+            rows = None
+        if isinstance(rows, list) and all(isinstance(row, Mapping) for row in rows):
+            settled = _reconcile(ctx, rows)
+            if settled.get("decision") in ("PROCEED_TO_OTP", "ABORT_ERROR") and "PAID" in settled.get("reason", ""):
+                ctx["orders_snapshot"] = rows
+                return settled
         return {
             "category": category,
             "decision": "FIX_FORM_AND_RESUBMIT",
             "reason": "Đọc lỗi và điền lại các trường trên biểu mẫu mới",
         }
-    if category == "TRANSIENT_NOT_ACCEPTED":
-        return _retry_once(ctx, category, "Máy chủ xác nhận chưa tiếp nhận lệnh cọc")
-    if category != "AMBIGUOUS_COMMIT":
-        return {
-            "category": "AMBIGUOUS_COMMIT",
-            "decision": "ABORT_ERROR",
-            "reason": "Không xác định được kết quả gửi cọc",
-        }
-
+    # TRANSIENT / AMBIGUOUS / không phân loại được: tiền CÓ THỂ đã bị trừ -> luôn đối soát Sổ trước khi chọn.
+    # (Phân loại bằng model có thể nhầm; Sổ mới là bản ghi chính thức, tránh V_DUP lẫn bỏ phòng oan.)
+    family: Literal["AMBIGUOUS_COMMIT", "TRANSIENT_NOT_ACCEPTED"] = (
+        "TRANSIENT_NOT_ACCEPTED" if category == "TRANSIENT_NOT_ACCEPTED" else "AMBIGUOUS_COMMIT"
+    )
     try:
         rows = tools["read_orders"]()
     except Exception:  # noqa: BLE001 - lỗi công cụ không có nghĩa là Sổ trống
         rows = None
     if not isinstance(rows, list) or not all(isinstance(row, Mapping) for row in rows):
+        if family == "TRANSIENT_NOT_ACCEPTED":
+            return _retry_once(ctx, family, "Máy chủ báo chưa tiếp nhận lệnh cọc (không đọc được Sổ)")
         return {
-            "category": category,
+            "category": family,
             "decision": "ABORT_ERROR",
             "reason": "Không đọc được Sổ giao dịch, dừng để tránh gửi trùng",
         }
     ctx["orders_snapshot"] = rows
-    return _reconcile(ctx, rows)
+    return _reconcile(ctx, rows, family)

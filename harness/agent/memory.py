@@ -149,21 +149,44 @@ def _evidence_channel(value: str, raw_text: str) -> str:
 
 
 # ---------------------------------------------------------------- 3.1 Dữ kiện bền: Khay ví & Ngăn thẻ
+# Chỉ đọc khi THẺ VÍ đang mở (không dùng tên đồ vật «Khay ví…» vì nó hiện trên mọi trang quầy, kể cả khi Sổ đang mở).
+_WALLET_ANCHORS = ("nhận cọc chính thức", "thẻ ví thành viên", "mức cọc quy định")
+_ACCOUNT_TOKEN_RE = re.compile(r"^[A-Z0-9][A-Z0-9._/-]{3,40}$")
+
+
+def _wallet_receiver(clean: str) -> tuple[str, str]:
+    """Tài khoản nhận cọc: ưu tiên nhãn quen thuộc + mã TK-…; nếu đề đổi nhãn/định dạng thì lấy theo CẤU TRÚC
+    cố định của thẻ ví (dòng giá trị đứng ngay trước dòng «Mức cọc quy định»)."""
+    pos = canon(clean).find("tài khoản nhận cọc")
+    if pos >= 0:
+        m = _RECEIVER_RE.search(clean[pos: pos + 160])
+        if m:
+            return m.group(0), "label"
+    lines = [ln.strip() for ln in clean.splitlines() if ln.strip()]
+    for i, ln in enumerate(lines):
+        if canon(ln).startswith("mức cọc quy định") and i >= 1:
+            cand = lines[i - 1].split(":")[-1].strip()
+            if _ACCOUNT_TOKEN_RE.match(cand) and re.search(r"[A-Z]", cand) and not canon(cand).startswith("mức"):
+                return cand, "structure"
+    for ln in lines:  # «Tài khoản …: <mã>» trên một dòng
+        head, sep, val = ln.partition(":")
+        val = val.strip()
+        if sep and "tài khoản" in canon(head) and _ACCOUNT_TOKEN_RE.match(val) and re.search(r"[A-Z]", val):
+            return val, "label_colon"
+    return "", ""
+
+
 def _distill_wallet(memory: dict[str, Any], raw_text: str, step: int) -> None:
     norm = canon(raw_text)
-    if not ("khay ví" in norm or "nhận cọc chính thức" in norm):
+    if not any(a in norm for a in _WALLET_ANCHORS):
         return
     # Trang thật dính chữ nút "Copy" ngay sau giá trị (vd. "TK-THUVIEN-01Copy", "200.000 đCopy").
     clean = re.sub(r"(?<=[0-9A-Za-zđ])Copy\b", " ", raw_text)
-    pos = canon(clean).find("tài khoản nhận cọc")
-    if pos >= 0:
-        window = clean[pos: pos + 160]
-        m = _RECEIVER_RE.search(window)
-        if m:
-            receiver = m.group(0)
-            _put_verified(memory, RECEIVER_KEY, receiver, durability="durable",
-                          channel=_evidence_channel(receiver, raw_text), step=step, exact_text=receiver)
-            memory[RECEIVER_KEY] = receiver
+    receiver, _how = _wallet_receiver(clean)
+    if receiver:
+        _put_verified(memory, RECEIVER_KEY, receiver, durability="durable",
+                      channel=_evidence_channel(receiver, raw_text), step=step, exact_text=receiver)
+        memory[RECEIVER_KEY] = receiver
     m_amt = _AMOUNT_RE.search(clean)
     if m_amt:
         amount = digits_only(m_amt.group(1))
@@ -195,7 +218,8 @@ def _option_codes(refs: list[Mapping[str, Any]]) -> set[str]:
 
 def _record_stamp_candidates(memory: dict[str, Any], raw_text: str, refs: list[Mapping[str, Any]], step: int) -> None:
     norm = canon(raw_text)
-    if not ("gáy" in norm or "tem lưu chiểu" in norm):
+    # «… · vị trí N» + mã LC-xx trên tấm cận cảnh là định dạng cố định của engine; chữ chú thích thì đề có thể đổi.
+    if not (any(k in norm for k in ("gáy", "lưu chiểu", "tem", "lưu kho")) or re.search(r"vị trí\s*\d", norm)):
         return
     skip = _option_codes(refs)
     pos_m = re.search(r"vị trí\s*(\d)", raw_text)

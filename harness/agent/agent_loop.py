@@ -27,13 +27,38 @@ def _buttons(snapshot: Snapshot) -> list[Mapping[str, Any]]:
     return [r for r in snapshot.get("refs") or [] if r.get("role") == "button"]
 
 
-def _lock_panel(snapshot: Snapshot) -> tuple[bool, Mapping[str, Any] | None, Mapping[str, Any] | None]:
-    """(ổ khoá đang mở?, nút Mở chốt, đồ vật Hộp khoá ngoài phòng)."""
+_LOCK_BOX_KEY = "_lock_box_name"
+_DOORISH_RE = re.compile(r"^(cửa|cổng)\b|\bsang\b")
+
+
+def _remember_lock_box(snapshot: Snapshot, memory: dict[str, Any]) -> None:
+    """Ổ khoá vừa mở -> đồ vật nền phòng bấm thành công gần nhất chính là hộp khoá (đề có thể đổi tên đồ vật)."""
+    for entry in reversed(memory.get("tried_actions_log") or []):
+        if not isinstance(entry, Mapping) or entry.get("ok") is False:
+            continue
+        role, _, rest = str(entry.get("fingerprint") or "").partition("|")
+        fp_name, _, fp_region = rest.rpartition("|")
+        name = str(entry.get("name") or fp_name)
+        region = str(entry.get("region") or fp_region)
+        if entry.get("action_type", "click_ref") == "click_ref" and canon(region) == "căn phòng" and name:
+            memory[_LOCK_BOX_KEY] = name
+            return
+
+
+def _lock_panel(snapshot: Snapshot, memory: Mapping[str, Any] | None = None,
+                ) -> tuple[bool, Mapping[str, Any] | None, Mapping[str, Any] | None]:
+    """(ổ khoá đang mở?, nút Mở chốt, đồ vật hộp khoá ngoài phòng)."""
     btns = _buttons(snapshot)
     is_open = any(_WHEEL_BTN_RE.match(canon(b.get("name"))) for b in btns)
     unlock = next((b for b in btns if canon(b.get("name")).startswith("mở chốt")), None)
-    box = next((b for b in btns if "hộp khóa" in canon(b.get("name"))
-                and not canon(b.get("name")).startswith("cất lại")), None)
+    room_props = [b for b in btns if canon(b.get("region")) == "căn phòng"
+                  and not _DOORISH_RE.search(canon(b.get("name")))]
+    known = str((memory or {}).get(_LOCK_BOX_KEY) or "")
+    box = next((b for b in room_props if known and b.get("name") == known), None)
+    if box is None:
+        box = next((b for b in room_props if "hộp khóa" in canon(b.get("name"))), None)
+    if box is None:
+        box = next((b for b in room_props if re.search(r"khóa|bánh số|mã số", canon(b.get("name")))), None)
     return is_open, unlock, box
 
 
@@ -57,7 +82,7 @@ def _unlock_if_ready(snapshot: Snapshot, memory: dict[str, Any]) -> dict[str, An
     tried = memory.get(_LOCK_TRIED_KEY) if isinstance(memory.get(_LOCK_TRIED_KEY), list) else []
     if len(target) != 3 or target in tried:
         return None
-    is_open, unlock, _ = _lock_panel(snapshot)
+    is_open, unlock, _ = _lock_panel(snapshot, memory)
     if is_open and unlock is not None and _wheels_shown(snapshot) == target:
         memory[_LOCK_TRIED_KEY] = [*tried, target]
         return _click(unlock, f"3 bánh số đã ở {target} -> mở chốt khoá")
@@ -71,7 +96,7 @@ def _route_lock_action(action: dict[str, Any], snapshot: Snapshot, memory: dict[
     code = str(action.get("code"))
     if memory.get(_LOCK_TARGET_KEY) != code:
         memory[_LOCK_TARGET_KEY] = code
-    is_open, _, box = _lock_panel(snapshot)
+    is_open, _, box = _lock_panel(snapshot, memory)
     if not is_open and box is not None:
         return _click(box, f"mở Hộp khoá trước khi xoay bánh số tới {code}")
     return action
@@ -135,6 +160,8 @@ def run_agent_step(
 
     memory = ctx.get("memory")
     if isinstance(memory, dict):
+        if _lock_panel(snapshot, memory)[0] and not memory.get(_LOCK_BOX_KEY):
+            _remember_lock_box(snapshot, memory)
         ready = _unlock_if_ready(snapshot, memory)
         if ready is not None:
             return ready

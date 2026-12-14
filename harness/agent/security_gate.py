@@ -9,6 +9,7 @@ from harness.runtime.types import Action, GateVerdict, RefItem, Snapshot, StepCo
 
 from harness.agent.fact_utils import (
     FORM_STATE_KEY,
+    STAMP_FULL_RE,
     active_values,
     canon,
     value_is_verified,
@@ -27,6 +28,11 @@ _AMOUNT_FIELDS = ("amount", "deposit_amount")
 _FORBIDDEN_PATH_RE = re.compile(r"/(my-phone|api|owner|orders|status|handoff|action)(/|\?|$)", re.IGNORECASE)
 _CLOSE_NAME_RE = re.compile(r"^\s*(×|✕)?\s*(đóng|close|cất lại)", re.IGNORECASE)
 _MAX_SUBMITS = 3
+# Giá trị cổng đã DUYỆT cho từng ô biểu mẫu (theo tên ô thật trên trang). Dự phòng khi runtime không gán được
+# `field` vì đề đổi nhãn ô -> `form_values` thiếu; phân loại theo GIÁ TRỊ khớp dữ kiện đã xác thực, không theo nhãn.
+_FILLS_KEY = "_gate_form_fills"
+_KINDS = (("stamp", _STAMP_FIELDS, "mã tem"), ("receiver", _RECEIVER_FIELDS, "tài khoản nhận cọc"),
+          ("amount", _AMOUNT_FIELDS, "số tiền cọc"))
 
 
 def _find_ref(snapshot: Snapshot, ref: str) -> RefItem | None:
@@ -165,6 +171,30 @@ def _refilled_since(memory: Mapping[str, Any], since_step: int, controls: list[R
     return bool(need) and need.issubset(done)
 
 
+def _remember_fill(memory: Any, ctx: Mapping[str, Any], item: Mapping[str, Any] | None, kind: str, value: str) -> None:
+    if not isinstance(memory, dict) or not item:
+        return
+    fills = memory.setdefault(_FILLS_KEY, {})
+    if isinstance(fills, dict):
+        try:
+            step = int(ctx.get("step_index") or 0)
+        except (TypeError, ValueError):
+            step = 0
+        fills[str(item.get("name") or "")] = {"kind": kind, "value": value, "step": step}
+
+
+def _remembered_value(memory: Mapping[str, Any], kind: str, controls: list[RefItem], since_step: int) -> str:
+    fills = memory.get(_FILLS_KEY)
+    if not isinstance(fills, Mapping):
+        return ""
+    visible = {str(c.get("name") or "") for c in controls}
+    for name, rec in fills.items():
+        if (isinstance(rec, Mapping) and rec.get("kind") == kind and name in visible
+                and int(rec.get("step") or 0) >= since_step and value_is_verified(memory, kind, rec.get("value"))):
+            return str(rec.get("value"))
+    return ""
+
+
 def _paid_row_for_booking(ctx: Mapping[str, Any], trusted: Mapping[str, Any]) -> bool:
     rows = ctx.get("orders_snapshot")
     booking = canon(trusted.get("booking_code") or "")
@@ -179,6 +209,11 @@ def _check_pay(snapshot: Snapshot, item: Mapping[str, Any] | None, ctx: Mapping[
     form_values = ctx.get("form_values") if isinstance(ctx.get("form_values"), Mapping) else {}
     region = str((item or {}).get("region") or "")
     controls = _form_controls(snapshot, region)
+    state0 = memory.get(FORM_STATE_KEY) if isinstance(memory.get(FORM_STATE_KEY), Mapping) else {}
+    try:
+        since0 = int(state0.get("since_step") or 0) if state0.get("status") == "needs_reverify" else 0
+    except (TypeError, ValueError):
+        since0 = 0
 
     # Trạm 4 (Nhóm A & C1) — cả 3 giá trị phải truy được về dữ kiện ĐANG HIỆU LỰC.
     for kind, fields, label in (
@@ -189,6 +224,8 @@ def _check_pay(snapshot: Snapshot, item: Mapping[str, Any] | None, ctx: Mapping[
         if not active_values(memory, kind):
             return _block(f"chưa có {label} đã xác thực trong verified_facts — chưa được thanh toán")
         val = next((form_values.get(f) for f in fields if form_values.get(f)), "")
+        if not val and controls:
+            val = _remembered_value(memory, kind, controls, since0)
         if val and not value_is_verified(memory, kind, val):
             return _block(f"{label} '{val}' không khớp dữ kiện đã xác thực")
         if not val and controls:
@@ -297,15 +334,20 @@ def security_gate(
 
     # 4 · Truy nguồn giá trị nhạy cảm (Nhóm A & C1).
     if atype in ("fill_ref", "select_ref"):
-        for kind, fields, label in (
-            ("stamp", _STAMP_FIELDS, "mã tem"),
-            ("receiver", _RECEIVER_FIELDS, "tài khoản nhận cọc"),
-            ("amount", _AMOUNT_FIELDS, "số tiền cọc"),
-        ):
+        for kind, fields, label in _KINDS:
             if field in fields:
                 if value_is_verified(memory, kind, value):
+                    _remember_fill(ctx.get("memory"), ctx, item, kind, value)
                     return _allow(f"{label} khớp dữ kiện đã xác thực")
                 return _block(f"{label} '{value}' chưa được xác thực (chỉ có ở giả thuyết hoặc lệch dữ kiện)")
+        # Nhãn ô lạ (đề đổi chữ): nhận diện theo GIÁ TRỊ.
+        if not field and item is not None and _form_controls(snapshot, "") and item in _form_controls(snapshot, ""):
+            if STAMP_FULL_RE.match(value.strip().upper()) and not value_is_verified(memory, "stamp", value):
+                return _block(f"mã tem '{value}' chưa được xác thực (chỉ có ở giả thuyết hoặc lệch dữ kiện)")
+            for kind, _fields, label in _KINDS:
+                if value_is_verified(memory, kind, value):
+                    _remember_fill(ctx.get("memory"), ctx, item, kind, value)
+                    return _allow(f"{label} khớp dữ kiện đã xác thực")
 
     # 5 · Thanh toán (Nhóm C2 & D).
     if field == "pay":

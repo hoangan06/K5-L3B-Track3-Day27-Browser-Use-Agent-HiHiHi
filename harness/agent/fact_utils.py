@@ -24,6 +24,7 @@ INACTIVE_STATUSES = frozenset({"needs_reverify", "unverified", "stale", "invalid
 STAMP_RE = re.compile(r"\bLC-\d{2,3}\b")
 STAMP_FULL_RE = re.compile(r"^LC-\d{2,3}$")
 RECEIVER_FULL_RE = re.compile(r"^TK-[A-Z0-9]+(?:-[A-Z0-9]+)*$")
+ACCOUNT_TOKEN_RE = re.compile(r"^(?=.*[A-Z])[A-Z0-9][A-Z0-9._/-]{3,40}$")
 
 # Từ khóa nhận diện thông báo lỗi biểu mẫu (Nhóm D) — đã chuẩn hóa bằng `canon`.
 FORM_ERROR_HINTS = (
@@ -75,7 +76,10 @@ def _fact_kind(entry: Mapping[str, Any]) -> str:
     key = canon(entry.get("key") or "")
     if STAMP_FULL_RE.match(value):
         return "stamp"
-    if RECEIVER_FULL_RE.match(value.upper()) and value.upper().startswith("TK-"):
+    if RECEIVER_FULL_RE.match(value.upper()):
+        return "receiver"
+    # Đề có thể dùng định dạng tài khoản khác "TK-…": nhận theo tên khóa do memory ghi.
+    if ("receiver" in key or "tài khoản" in key) and ACCOUNT_TOKEN_RE.match(value.upper()):
         return "receiver"
     _, num = normalize_comparable_value(value)
     if num is not None and num:
