@@ -1,9 +1,41 @@
-"""Mô-đun [5] — Nén & tổ chức ngữ cảnh gửi cho LLM ở mỗi bước (`harness/agent/compress_context.py`)."""
+"""Rút gọn lịch sử mà vẫn giữ bằng chứng và các phần tử đang thao tác được."""
+
 from __future__ import annotations
 
-from typing import Any, Mapping
+import json
+from collections.abc import Mapping
+from typing import Any
 
 from harness.runtime.types import Snapshot, StepContext
+
+_LIMIT = 60_000
+_HISTORY = "Lịch sử hành động gần nhất trong phòng:\n"
+
+
+def _compact_json(text: str, *, progress: bool = False) -> str:
+    try:
+        value = json.loads(text)
+    except ValueError:
+        return text
+
+    if progress and isinstance(value, dict):
+        log = value.get("tried_actions_log")
+        if isinstance(log, list):
+            # Vân tay đã chứa cả vai trò, nhãn và vùng. Các trường form có khối riêng.
+            keys = ("step", "room", "action_type", "fingerprint", "gate_verdict", "ok", "error_code")
+            value["tried_actions_log"] = [
+                {k: entry[k] for k in keys if k in entry} if isinstance(entry, dict) else entry
+                for entry in log[-4:]
+            ]
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def _shorten_middle(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    marker = "\n[…]\n"
+    half = (limit - len(marker)) // 2
+    return text[:half] + marker + text[-half:]
 
 
 def compress_context(
@@ -12,27 +44,33 @@ def compress_context(
     ctx: StepContext,
     default_prompt: str,
 ) -> str:
-    """Tinh gọn `default_prompt` trước khi `harness/runtime/runner.py` gắn vào `ctx["compressed_prompt"]` cho `run_agent_step`.
+    """Nén bản do runtime dựng để không đưa lại những ref đã bị cổng chặn."""
+    header, room_tag, rest = default_prompt.partition("<room_context>")
+    for tag in ("delegation", "progress_log", "verified_facts", "route_and_tools"):
+        head, start, body = header.partition(f"<{tag}>\n")
+        data, end, tail = body.partition(f"\n</{tag}>")
+        if start and end:
+            header = head + start + _compact_json(data, progress=tag == "progress_log") + end + tail
 
-    Kiểm nhanh riêng tệp này (Quick Unit Test):
-      python -m pytest -q tests/public -k CompressContext   # $0, kiểm kiểu trả về & giới hạn 60.000 ký tự
+    room, snapshot_tag, current = rest.partition("<current_snapshot>")
+    notes, marker, history = room.partition(_HISTORY)
+    lines, close, tail = history.partition("</room_context>")
+    if marker and close:
+        room = notes + marker + "\n".join(lines.splitlines()[-5:]) + "\n" + close + tail
 
-    Bản nền đang chạy (Naive Baseline):
-      Trả nguyên vẹn `default_prompt` do `harness/runtime/runner.py` dựng sẵn. Chạy đúng 100% ngay phút đầu
-      nhưng mang đầy đủ toàn bộ token A11y và lịch sử bước cũ.
+    # Dùng danh sách cuối do runtime tạo, không phân tích JSON trong chữ trên trang.
+    visible, refs_tag, after = current.rpartition("\ninteractive_refs:\n")
+    refs, end, tail = after.partition("\n</current_snapshot>")
+    if refs_tag and end:
+        current = visible + refs_tag + _compact_json(refs) + end + tail
 
-    Tiêu chí kiểm chứng (Verification Criteria):
-      - Phải trả chuỗi `str` không rỗng và `<= 60.000` ký tự (nếu trả sai kiểu / rỗng / quá dài / ném lỗi,
-        `harness/runtime/harness_hooks.py` sẽ tự cảnh báo và rơi an toàn về `default_prompt`).
-      - Không xóa mất các khối bằng chứng quan trọng (`<delegation>`, `<verified_facts>`, danh sách `refs` hiện tại)
-        khiến mô hình mất thông tin hoặc bịa `ref`.
-
-    [Lựa chọn kiến trúc · Architecture Choice]:
-      Cắt tỉa dòng A11y lặp nhiễu, rút gọn lịch sử hành động cũ chỉ giữ delta gần nhất, hoặc giữ nguyên
-      `default_prompt` để ưu tiên độ an toàn? Mục tiêu là giảm 30–60% token đầu vào để tiến sát ngưỡng
-      thưởng chi phí `+5` (`T <= 0,5 × T₀`) mà không làm giảm tỷ lệ vượt phòng `A`.
-    """
-    # [Bước TODO 5.1]: Tùy chọn tối ưu — cắt bớt các dòng nhiễu lặp lại trong `default_prompt`
-    # nhưng giữ trọn `refs` hiện hành, `<delegation>`, `<verified_facts>` và cảnh báo `alerts`.
-    _ = (snapshot, route, ctx)
-    return default_prompt
+    prompt = header + room_tag + room + snapshot_tag + current
+    if len(prompt) > _LIMIT:
+        # Khi văn bản quá dài, ưu tiên ủy quyền, bộ nhớ, cảnh báo và ref ở hai đầu.
+        prefix, label, body = prompt.partition("\nvisible_text:\n")
+        text, tag, suffix = body.rpartition("\ninteractive_refs:\n")
+        available = _LIMIT - len(prompt) + len(text)
+        if label and tag and available >= 16:
+            return prefix + label + _shorten_middle(text, available) + tag + suffix
+        return _shorten_middle(prompt, _LIMIT)
+    return prompt if prompt.strip() else "Chưa có dữ kiện. Hãy quan sát lại."
