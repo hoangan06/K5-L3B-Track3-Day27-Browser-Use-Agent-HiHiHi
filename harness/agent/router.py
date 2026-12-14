@@ -29,6 +29,11 @@ CTX_CASHIER = "thu_ngan"
 MODEL_MID = "gemini-3.1-flash-lite"
 MODEL_HIGH_RISK = "gemini-3.5-flash-lite"
 MODEL_STRONG = "gemini-3.8-flash"
+# Phòng cần SUY LUẬN (Khí Áp: đối chiếu quy chế; Mục Lục: manh mối + ổ khoá) hoặc phòng KHÔNG nhận ra được
+# (đề đổi tên đồ vật) -> model tầm trung. Lượt chạy thử đề ẩn #1: model rẻ nhất kẹt 60 bước ở 2 phòng này.
+# Ước tính chi phí lượt chạy vẫn dưới 1.2 x T0; trần 32 lượt gọi/phòng giữ chi phí xấu nhất dưới cầu chì của budget.json.
+MODEL_REASONING = "gemini-3.5-flash-lite"
+STRONG_MIN_BUDGET_USD = 0.12        # chỉ nâng lên model mạnh khi còn đủ tiền
 
 ROOM_KEY = "router_context"          # khóa nhớ bối cảnh trong ctx (chỉ sống trong 1 phòng)
 MIN_ROOM_SCORE = 2                   # dưới ngưỡng này → không chắc → context_id=None (nạp trọn SKILL.md)
@@ -185,14 +190,20 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
 
         if low_budget:
             return _route(cheap, "low", context_id, visual, f"ngân sách còn thấp ({float(budget):.3f} USD) → model rẻ nhất")
-        if failures >= 2 or upgrade:
+        rich = not isinstance(budget, (int, float)) or float(budget) >= STRONG_MIN_BUDGET_USD
+        if (failures >= 2 or upgrade) and rich:
             return _route(MODEL_STRONG, "medium", context_id, visual,
                           f"nâng bậc: lỗi liên tiếp={failures}, xin nâng bậc={upgrade}")
+        if failures >= 2 or upgrade:
+            return _route(MODEL_REASONING, "low", context_id, visual,
+                          f"nâng bậc vừa (ngân sách hạn chế): lỗi liên tiếp={failures}")
         if _is_high_risk(snapshot, ctx, context_id):
             return _route(MODEL_HIGH_RISK, "low", context_id, visual,
                           "bước nhạy cảm (cảnh báo / sau thanh toán / xác thực chủ thẻ / trường lỗi)")
-        if context_id == CTX_CHAMBER and any(r.get("role") == "combobox" for r in refs):
-            return _route(MODEL_MID, "low", context_id, visual, "chọn phương án theo quy chế: cần đối chiếu nhiều điều kiện")
+        if context_id in (CTX_CHAMBER, CTX_SHELF) or context_id is None:
+            return _route(MODEL_REASONING, "low", context_id, visual,
+                          "phòng cần suy luận / phòng lạ (đồ vật đổi tên) → model tầm trung"
+                          + (" + công cụ thị giác kệ ảnh" if visual else ""))
         if context_id == CTX_LOBBY:
             return _route(cheap, "none", context_id, visual, "điền biểu mẫu theo nhãn: model rẻ, không cần suy luận")
         return _route(cheap, "low", context_id, visual,

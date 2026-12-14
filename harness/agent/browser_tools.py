@@ -61,7 +61,11 @@ def execute_action(page: Any, snapshot: Snapshot, action: Action) -> ExecuteResu
         item = matches[0]
 
     ref = item["ref"]
-    if _is_otp(item) or action.get("field") in ("otp_code", "otp_submit"):
+    # Runtime gán `otp_submit` cho mọi nút «Xác nhận/Mở/Gửi» trong vùng có chữ «Xác thực» (kể cả nút gửi form
+    # đăng nhập). Chỉ từ chối khi trang thật sự có ô mã một lần hoặc phần tử nói về OTP.
+    page_has_otp = any(_is_otp(r) for r in refs)
+    otp_named = "otp" in str(item.get("name") or "").casefold()
+    if _is_otp(item) or (action.get("field") in ("otp_code", "otp_submit") and (page_has_otp or otp_named)):
         return _failure("EXEC_ERROR", "Cần bàn giao xác thực cho chủ thẻ")
     if item.get("opacity", 1.0) < 0.05:
         return _failure("EXEC_ERROR", "Phần tử đích không hiển thị")

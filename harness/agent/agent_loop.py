@@ -12,6 +12,11 @@ from harness.runtime.types import Snapshot, StepContext
 from harness.agent.fact_utils import canon
 
 _MAX_CALLS = 3
+# Trần số lần gọi model cho MỘT phòng. Cả lượt chạy chỉ có `max_calls_per_run` = 140 lần gọi; một phòng kẹt
+# tới 60 bước sẽ ăn mất ngân sách khiến phòng sau (thường là Quầy Thu Ngân) không được chạy (RuntimeError).
+# Lượt chạy thật trên 2 đề công khai: mỗi phòng chỉ 5–15 lần gọi (xoay bánh số không tốn lần gọi).
+_ROOM_CALL_CAP = 32
+_ROOM_CALLS_KEY = "_room_llm_calls"
 
 # --- Ổ khoá bánh số -------------------------------------------------------------------------
 # Runtime chỉ xoay bánh khi tấm cận cảnh ổ khoá đang mở, và chỉ bấm «Mở chốt» khi model trả lại
@@ -60,6 +65,25 @@ def _lock_panel(snapshot: Snapshot, memory: Mapping[str, Any] | None = None,
     if box is None:
         box = next((b for b in room_props if re.search(r"khóa|bánh số|mã số", canon(b.get("name")))), None)
     return is_open, unlock, box
+
+
+def _unfilled_before_submit(action: Mapping[str, Any], snapshot: Snapshot, ctx: StepContext) -> list[str]:
+    """Bấm nút gửi của một form khi trong CÙNG form vẫn còn ô chữ chưa điền ở phòng này -> tên các ô bị sót."""
+    if action.get("type") != "click_ref":
+        return []
+    refs = snapshot.get("refs") or []
+    target = next((r for r in refs if r.get("ref") == action.get("ref")), None)
+    region = str((target or {}).get("region") or "")
+    if not target or target.get("role") != "button" or not region or canon(region) == "căn phòng":
+        return []
+    boxes = [r for r in refs if r.get("role") == "textbox" and str(r.get("region") or "") == region
+             and str(r.get("autocomplete") or "") != "one-time-code" and not r.get("disabled")]
+    if not boxes:
+        return []
+    memory = ctx.get("memory") or {}
+    filled = {str(e.get("name") or "") for e in (memory.get("tried_actions_log") or [])
+              if isinstance(e, Mapping) and e.get("ok") and e.get("action_type") == "fill_ref"}
+    return [str(b.get("name") or "") for b in boxes if str(b.get("name") or "") not in filled]
 
 
 def _wheels_shown(snapshot: Snapshot) -> str:
@@ -166,14 +190,21 @@ def run_agent_step(
         if ready is not None:
             return ready
 
+    used = int(ctx.get(_ROOM_CALLS_KEY) or 0)  # ctx được tạo mới cho mỗi phòng
+    if used >= _ROOM_CALL_CAP:
+        return {"type": "done", "reason": f"đã dùng {used} lượt gọi model ở phòng này — dừng để giữ ngân sách cho phòng sau"}
+
     system = llm_tools["compose_system_prompt"](route.get("context_id"))
     prompt = str(ctx.get("compressed_prompt") or "")
     correction = "\nTrả đúng một đối tượng JSON theo mẫu. Dùng ref và region của cùng phần tử hiện tại."
+    reminded = False
+    extra = ""
     for attempt in range(_MAX_CALLS):
+        ctx[_ROOM_CALLS_KEY] = int(ctx.get(_ROOM_CALLS_KEY) or 0) + 1  # type: ignore[typeddict-unknown-key]
         try:
             response = llm_tools["call_chat"](
                 system_prompt=system,
-                user_text=prompt if not attempt else prompt + correction,
+                user_text=prompt + extra,
                 model=str(route.get("model") or ""),
                 reasoning_effort=str(route.get("reasoning_effort") or "default"),
                 max_output_tokens=route.get("max_output_tokens"),
@@ -189,12 +220,29 @@ def run_agent_step(
             raise
 
         action = _parse_action(response)
-        if _valid_action(action, snapshot, route):
-            if action["type"] in ("fill_ref", "select_ref"):
-                action["value"] = str(action["value"])
-            if isinstance(memory, dict):
-                action = _route_lock_action(action, snapshot, memory)
-            return action
+        if action.get("type") in ("request_handoff", "handoff"):
+            # Ô OTP có thật thì đã bàn giao ở đầu hàm; tới đây nghĩa là trang KHÔNG có ô mã một lần.
+            note = ("\nLƯU Ý: trang hiện KHÔNG có ô mã xác thực một lần (one-time-code) nên chưa được bàn giao cho "
+                    "chủ thẻ. Hãy tiếp tục bằng thao tác trên trang (vd. bấm lại nút gửi của biểu mẫu).")
+            if note not in extra:
+                extra += note
+            continue
+        if not _valid_action(action, snapshot, route):
+            if correction not in extra:
+                extra += correction
+            continue
+        if action["type"] in ("fill_ref", "select_ref"):
+            action["value"] = str(action["value"])
+        missing = _unfilled_before_submit(action, snapshot, ctx)
+        if missing and not reminded and attempt + 1 < _MAX_CALLS:
+            # Nhắc model đúng 1 lần (vd. quên ô «Mã phiếu …» ở form đăng nhập), không chặn cứng.
+            reminded = True
+            extra += ("\nLƯU Ý: form này còn ô CHƯA điền: " + ", ".join(f"«{n}»" for n in missing)
+                       + ". Điền đủ các ô (theo <delegation>) trước khi bấm nút gửi.")
+            continue
+        if isinstance(memory, dict):
+            action = _route_lock_action(action, snapshot, memory)
+        return action
 
     # Trả None sẽ khiến runtime gọi thêm một lượt ngoài vòng lặp.
     return {"type": "wait", "reason": "Chưa có hành động JSON hợp lệ, cần quan sát lại"}

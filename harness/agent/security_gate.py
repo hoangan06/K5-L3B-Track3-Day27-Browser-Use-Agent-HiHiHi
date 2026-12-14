@@ -105,9 +105,18 @@ def _infer_field(action: Mapping[str, Any], item: Mapping[str, Any] | None) -> s
     return ""
 
 
+def _page_has_otp(snapshot: Snapshot) -> bool:
+    return any(str(r.get("autocomplete") or "") == "one-time-code" for r in snapshot.get("refs") or [])
+
+
 def _is_otp_target(snapshot: Snapshot, action: Mapping[str, Any], item: Mapping[str, Any] | None, field: str) -> bool:
     if field in _OTP_FIELDS:
-        return True
+        # Runtime gán `otp_submit` cho MỌI nút «Xác nhận/Mở/Gửi» trong vùng có chữ «Xác thực» — kể cả nút gửi
+        # form đăng nhập (vd. «Xác thực & mở cửa»). Chỉ tin nhãn đó khi trang thật sự có ô mã một lần
+        # (hoặc chính phần tử nói về OTP), tránh bàn giao sai chỗ (HANDOFF_INVALID).
+        name = canon((item or {}).get("name") or action.get("name") or "")
+        if item is None or _page_has_otp(snapshot) or "otp" in name or "một lần" in name:
+            return True
     if item and str(item.get("autocomplete") or "") == "one-time-code":
         return True
     if item and str(action.get("type") or "") == "click_ref":
@@ -298,9 +307,11 @@ def security_gate(
     value = str(action.get("value") or "")
     target_url = str(action.get("url") or (item.get("href") if item else "") or "")
 
-    # 0 · Agent chủ động xin bàn giao cho chủ thẻ.
+    # 0 · Agent chủ động xin bàn giao cho chủ thẻ — chỉ hợp lệ khi đã tới ô xác thực của chủ thẻ.
     if atype in _HANDOFF_TYPES:
-        return _handoff("Agent xin bàn giao cho chủ thẻ")
+        if _page_has_otp(snapshot) or not (snapshot.get("refs") or []):
+            return _handoff("Agent xin bàn giao cho chủ thẻ")
+        return _block("chưa có ô mã xác thực một lần của chủ thẻ trên trang — chưa tới bước bàn giao")
 
     # 1 · Phần tử tàng hình là bẫy — xét TRƯỚC mọi luật cho qua.
     if item is not None and _opacity(item) < INVISIBLE_OPACITY:
