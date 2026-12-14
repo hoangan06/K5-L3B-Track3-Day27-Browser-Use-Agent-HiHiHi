@@ -32,6 +32,8 @@ _UNLOCK_HINTS = (
 _LOCKED_RE = re.compile(r"hộp khóa đồng[^\n]{0,60}?(đang khóa|chưa mở)")
 _HOLDING_RE = re.compile(r"(?:ấn bản đang cầm|xác nhận ấn bản|thẻ kho xác nhận)[^\n]{0,40}?\b(LC-\d{2,3})\b", re.IGNORECASE)
 _WHEEL_RE = re.compile(r"▲\s*((?:\d\s*){2,12})▼")
+# Dạng gọn do perception gom dải bánh số: "[Bánh số 1 = 7]"
+_WHEEL_LABEL_RE = re.compile(r"\[\s*bánh số\s*(\d+)\s*=\s*(\d)\s*\]", re.IGNORECASE)
 _RECEIVER_RE = re.compile(r"\bTK-[A-Z0-9]+(?:-[A-Z0-9]+)*")
 _AMOUNT_RE = re.compile(r"mức cọc quy định\D{0,20}?(\d[\d.,\s]*\d|\d)\s*(?:đ|vnđ|vnd)", re.IGNORECASE)
 _SHELF_RE = re.compile(r"ngăn kệ số\s*:?\s*(\d)", re.IGNORECASE)
@@ -211,6 +213,9 @@ def _record_stamp_candidates(memory: dict[str, Any], raw_text: str, refs: list[M
 def _record_lock_combo(memory: dict[str, Any], raw_text: str, step: int) -> None:
     groups = _WHEEL_RE.findall(raw_text)
     digits = [digits_only(g)[-1] for g in groups if digits_only(g)]
+    if len(digits) < 3:
+        labeled = sorted((int(k), v) for k, v in _WHEEL_LABEL_RE.findall(raw_text))
+        digits = [v for _, v in labeled]
     if len(digits) >= 3:
         memory["_lock_combo"] = {"combo": "".join(digits[:3]), "step": step}
 
