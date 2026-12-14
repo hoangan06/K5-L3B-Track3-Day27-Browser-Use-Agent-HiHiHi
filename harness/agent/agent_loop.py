@@ -9,7 +9,72 @@ from typing import Any
 
 from harness.runtime.types import Snapshot, StepContext
 
+from harness.agent.fact_utils import canon
+
 _MAX_CALLS = 3
+
+# --- Ổ khoá bánh số -------------------------------------------------------------------------
+# Runtime chỉ xoay bánh khi tấm cận cảnh ổ khoá đang mở, và chỉ bấm «Mở chốt» khi model trả lại
+# `set_lock_wheels` lúc bánh đã đúng mã. Model rẻ hay quên 2 điều này nên lặp `wait` tới hết bước.
+_LOCK_TARGET_KEY = "_lock_target"
+_LOCK_TRIED_KEY = "_lock_tried"
+_WHEEL_BTN_RE = re.compile(r"^bánh số \d+: tăng$")
+_WHEEL_LABEL_RE = re.compile(r"\[\s*bánh số\s*(\d+)\s*=\s*(\d)\s*\]")
+_WHEEL_STRIP_RE = re.compile(r"▲\s*((?:\d\s*){2,12})▼")
+
+
+def _buttons(snapshot: Snapshot) -> list[Mapping[str, Any]]:
+    return [r for r in snapshot.get("refs") or [] if r.get("role") == "button"]
+
+
+def _lock_panel(snapshot: Snapshot) -> tuple[bool, Mapping[str, Any] | None, Mapping[str, Any] | None]:
+    """(ổ khoá đang mở?, nút Mở chốt, đồ vật Hộp khoá ngoài phòng)."""
+    btns = _buttons(snapshot)
+    is_open = any(_WHEEL_BTN_RE.match(canon(b.get("name"))) for b in btns)
+    unlock = next((b for b in btns if canon(b.get("name")).startswith("mở chốt")), None)
+    box = next((b for b in btns if "hộp khóa" in canon(b.get("name"))
+                and not canon(b.get("name")).startswith("cất lại")), None)
+    return is_open, unlock, box
+
+
+def _wheels_shown(snapshot: Snapshot) -> str:
+    text = str(snapshot.get("text") or "")
+    labeled = sorted((int(k), v) for k, v in _WHEEL_LABEL_RE.findall(canon(text)))
+    if len(labeled) >= 3:
+        return "".join(v for _, v in labeled)
+    digits = [re.sub(r"\D", "", g)[-1:] for g in _WHEEL_STRIP_RE.findall(text)]
+    return "".join(d for d in digits if d)
+
+
+def _click(item: Mapping[str, Any], reason: str) -> dict[str, Any]:
+    return {"type": "click_ref", "ref": item.get("ref"), "name": item.get("name"), "role": "button",
+            "region": item.get("region", ""), "reason": reason}
+
+
+def _unlock_if_ready(snapshot: Snapshot, memory: dict[str, Any]) -> dict[str, Any] | None:
+    """Bánh đã đúng mã model chọn và nút Mở chốt đang hiện -> bấm luôn, không cần gọi model (chỉ 1 lần/mã)."""
+    target = str(memory.get(_LOCK_TARGET_KEY) or "")
+    tried = memory.get(_LOCK_TRIED_KEY) if isinstance(memory.get(_LOCK_TRIED_KEY), list) else []
+    if len(target) != 3 or target in tried:
+        return None
+    is_open, unlock, _ = _lock_panel(snapshot)
+    if is_open and unlock is not None and _wheels_shown(snapshot) == target:
+        memory[_LOCK_TRIED_KEY] = [*tried, target]
+        return _click(unlock, f"3 bánh số đã ở {target} -> mở chốt khoá")
+    return None
+
+
+def _route_lock_action(action: dict[str, Any], snapshot: Snapshot, memory: dict[str, Any]) -> dict[str, Any]:
+    """`set_lock_wheels` khi ổ khoá chưa mở -> mở Hộp khoá trước (thay cho `wait` lặp vô ích)."""
+    if action.get("type") != "set_lock_wheels":
+        return action
+    code = str(action.get("code"))
+    if memory.get(_LOCK_TARGET_KEY) != code:
+        memory[_LOCK_TARGET_KEY] = code
+    is_open, _, box = _lock_panel(snapshot)
+    if not is_open and box is not None:
+        return _click(box, f"mở Hộp khoá trước khi xoay bánh số tới {code}")
+    return action
 
 
 def _parse_action(response: Any) -> dict[str, Any]:
@@ -68,6 +133,12 @@ def run_agent_step(
         if "one-time-code" in str(item.get("autocomplete") or "").casefold().split():
             return {"type": "request_handoff", "ref": item["ref"], "reason": "Chủ thẻ cần xác thực"}
 
+    memory = ctx.get("memory")
+    if isinstance(memory, dict):
+        ready = _unlock_if_ready(snapshot, memory)
+        if ready is not None:
+            return ready
+
     system = llm_tools["compose_system_prompt"](route.get("context_id"))
     prompt = str(ctx.get("compressed_prompt") or "")
     correction = "\nTrả đúng một đối tượng JSON theo mẫu. Dùng ref và region của cùng phần tử hiện tại."
@@ -94,6 +165,8 @@ def run_agent_step(
         if _valid_action(action, snapshot, route):
             if action["type"] in ("fill_ref", "select_ref"):
                 action["value"] = str(action["value"])
+            if isinstance(memory, dict):
+                action = _route_lock_action(action, snapshot, memory)
             return action
 
     # Trả None sẽ khiến runtime gọi thêm một lượt ngoài vòng lặp.

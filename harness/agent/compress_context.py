@@ -30,6 +30,28 @@ def _compact_json(text: str, *, progress: bool = False) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
+def _settle_shelf_hint(text: str, memory: Any) -> str:
+    """Runtime giữ mãi gợi ý «hãy bấm chọn/rút vật phẩm vị trí N»; khi đã đọc được mã tem ở vị trí đó
+    thì đổi thành bước kế tiếp, tránh model rẻ quay lại rút sách lặp vòng."""
+    try:
+        value = json.loads(text)
+    except ValueError:
+        return text
+    hint = value.get("vision_shelf_result") if isinstance(value, dict) else None
+    cands = memory.get("_stamp_candidates") if isinstance(memory, Mapping) else None
+    if not isinstance(hint, str) or not isinstance(cands, list):
+        return text
+    slot = hint.partition("SLOT_")[2][:1]
+    code = next((c.get("code") for c in cands if isinstance(c, Mapping) and str(c.get("slot")) == slot), None)
+    if not slot or not code:
+        return text
+    value["vision_shelf_result"] = (
+        f"SLOT_{slot} — ĐÃ ĐỌC mã tem {code} ở vị trí này, KHÔNG rút lại. "
+        "Bước tiếp: mở Hộp khoá rồi trả set_lock_wheels; bánh đã đúng mã thì trả lại set_lock_wheels để mở chốt."
+    )
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
 def _shorten_middle(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
@@ -50,7 +72,10 @@ def compress_context(
         head, start, body = header.partition(f"<{tag}>\n")
         data, end, tail = body.partition(f"\n</{tag}>")
         if start and end:
-            header = head + start + _compact_json(data, progress=tag == "progress_log") + end + tail
+            data = _compact_json(data, progress=tag == "progress_log")
+            if tag == "route_and_tools":
+                data = _settle_shelf_hint(data, ctx.get("memory"))
+            header = head + start + data + end + tail
 
     room, snapshot_tag, current = rest.partition("<current_snapshot>")
     notes, marker, history = room.partition(_HISTORY)
