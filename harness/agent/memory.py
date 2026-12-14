@@ -245,7 +245,9 @@ def _record_librarian_request(memory: dict[str, Any], raw_text: str, refs: list[
     best = str(memory.get(_REQUEST_KEY) or "")
     for line in raw_text.splitlines():
         ln = line.strip()
-        if len(ln) >= 40 and "bìa" in canon(ln) and len(ln) > len(best):
+        low = canon(ln)
+        about_cover = "bìa" in low or ("màu" in low and any(w in low for w in ("dấu", "niêm", "dập", "biểu tượng")))
+        if len(ln) >= 40 and about_cover and len(ln) > len(best):
             best = ln
     if best:
         memory[_REQUEST_KEY] = best

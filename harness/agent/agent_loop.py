@@ -128,12 +128,24 @@ def _candidates_note(memory: Mapping[str, Any]) -> str:
 
 
 _BOOK_BTN_RE = re.compile(r"vị trí\s*(\d)\b")
+_SHELF_IMG_RE = re.compile(r"vị trí\s*(\d)\s*$")  # ảnh trên kệ; ảnh cận cảnh có đuôi «(cận cảnh)»
 _INSPECTED_KEY = "_inspected_slots"
 
 
 def _book_buttons(snapshot: Snapshot) -> dict[str, Mapping[str, Any]]:
-    """Nút chọn/rút sách trên kệ: tên có «vị trí k» (định dạng cố định của engine), ngoài nền phòng."""
+    """Nút chọn/rút sách trên kệ -> {vị trí: nút}. Nhãn ẢNH «… vị trí k» là định dạng cố định (runtime cần nó để
+    gửi 6 ảnh cho công cụ thị giác), còn tên NÚT là chữ đề được đổi -> ghép nút đứng ngay trước ảnh cùng vùng;
+    tên nút có «vị trí k» chỉ là đường phụ."""
+    refs = [r for r in snapshot.get("refs") or [] if isinstance(r, Mapping)]
     found: dict[str, Mapping[str, Any]] = {}
+    for i, r in enumerate(refs):
+        m = _SHELF_IMG_RE.search(canon(r.get("name")))
+        if r.get("role") != "img" or not m or i == 0:
+            continue
+        prev = refs[i - 1]
+        if (prev.get("role") == "button" and canon(prev.get("region")) == canon(r.get("region"))
+                and not canon(prev.get("name")).startswith("cất lại")):
+            found.setdefault(m.group(1), prev)
     for b in _buttons(snapshot):
         name = canon(b.get("name"))
         m = _BOOK_BTN_RE.search(name)
@@ -166,51 +178,109 @@ def _wheel_distance(a: str, b: str) -> int:
     return sum(min((int(x) - int(y)) % 10, (int(y) - int(x)) % 10) for x, y in zip(a, b)) if len(a) == len(b) == 3 else 99
 
 
-def _lock_fallback(snapshot: Snapshot, memory: dict[str, Any]) -> dict[str, Any] | None:
-    """Đường lui TẤT ĐỊNH sau khi ổ khoá báo sai (thị giác chọn nhầm sách): không gọi model.
-    1) Đọc mã tem của MỌI cuốn chưa xem (mở/đóng tấm cận cảnh, 2 bước/cuốn).
-    2) Mở hộp khoá một lần rồi thử lần lượt các mã <chữ số ngăn thẻ><2 số của tem>, mã gần vị trí bánh hiện tại
-       nhất trước; mở khoá sai thì ổ khoá vẫn mở nên xoay thẳng sang mã kế tiếp.
-    (Lượt chạy thử đề ẩn #3 hết 315 giây vì làm việc này qua model; runtime chỉ xoay bằng «tăng».)"""
-    if not memory.get(_LOCK_FAILED_KEY):
-        return None
-    digit = re.sub(r"\D", "", str(memory.get("shelf_digit") or ""))[-1:]
-    if not digit:
-        return None
+_PICK_RE = re.compile(r'vision_shelf_result"?\s*:\s*"?SLOT_(\d)')
+_PICK_KEY = "_vision_pick"
+_RETRY_KEY = "_vision_retry_from"   # các vị trí thị giác đã chọn mà sai, ghi lúc hỏi lại thị giác
+_MAX_VISION_RETRIES = 2
+_ROOM_RESET_KEY = "_lock_room_reset"
+# Trạng thái ổ khoá chỉ có nghĩa trong phòng Mục Lục; working memory sống xuyên phòng nên phải xoá khi sang phòng
+# mới (ctx tạo mới mỗi phòng), nếu không đường lui sẽ tự bấm «Cất lại» ở Buồng Khí Áp / Quầy Thu Ngân.
+_ROOM_SCOPED_KEYS = (_LOCK_TARGET_KEY, _LOCK_TRIED_KEY, _LOCK_FAILED_KEY, _LOCK_BOX_KEY, _FORCED_BOX_KEY,
+                     _NOT_LOCK_KEY, _INSPECTED_KEY, _PICK_KEY, _RETRY_KEY, _VISION_KEY)
+
+
+def _vision_pick(memory: dict[str, Any], prompt: str) -> str:
+    """Vị trí công cụ thị giác vừa chọn: runtime ghi «vision_shelf_result: SLOT_k» trong prompt của bước."""
+    m = _PICK_RE.search(prompt or "")
+    if m:
+        memory[_PICK_KEY] = m.group(1)
+    return str(memory.get(_PICK_KEY) or "")
+
+
+def _closer(snapshot: Snapshot) -> Mapping[str, Any] | None:
+    return next((b for b in _buttons(snapshot) if canon(b.get("name")).startswith("cất lại")), None)
+
+
+def _go_read(slot: str, books: Mapping[str, Mapping[str, Any]], snapshot: Snapshot,
+             memory: dict[str, Any]) -> dict[str, Any]:
+    closer = _closer(snapshot)
+    if closer is not None:  # runtime đổi cú bấm vào nút bị che thành «đóng cận cảnh» -> tự đóng trước
+        return _click(closer, f"đóng tấm cận cảnh để xem cuốn vị trí {slot}")
+    memory[_INSPECTED_KEY] = sorted({*(memory.get(_INSPECTED_KEY) or []), slot})
+    return _click(books[slot], f"xem cuốn vị trí {slot} để đọc mã tem")
+
+
+def _go_try(code: str, snapshot: Snapshot, memory: dict[str, Any], why: str) -> dict[str, Any] | None:
+    memory[_LOCK_TARGET_KEY] = code
     is_open, _, box = _lock_panel(snapshot, memory)
-    closer = next((b for b in _buttons(snapshot) if canon(b.get("name")).startswith("cất lại")), None)
+    if is_open:
+        return _unlock_if_ready(snapshot, memory) or _spin_step(snapshot, memory) or {
+            "type": "set_lock_wheels", "code": code, "reason": why}
+    closer = _closer(snapshot)
+    if closer is not None:
+        return _click(closer, f"đóng tấm cận cảnh để mở hộp khoá thử mã {code}")
+    if box is not None:
+        return _click(box, f"mở hộp khoá để thử mã {code}")
+    return None  # chưa biết hộp khoá (đề đổi tên) -> để model mở; mở rồi thì tự lái tiếp
 
-    seen = {str((c or {}).get("slot")) for c in memory.get("_stamp_candidates") or []}
-    seen |= set(memory.get(_INSPECTED_KEY) or [])
+
+def _lock_autopilot(snapshot: Snapshot, memory: dict[str, Any], prompt: str) -> dict[str, Any] | None:
+    """Phòng Mục Lục, phần TẤT ĐỊNH (không gọi model) sau khi đã có chữ số ngăn thẻ và kết quả thị giác.
+    - Chưa sai lần nào: đã đọc tem cuốn thị giác chọn -> đóng cận cảnh, mở hộp, xoay chiều ngắn, mở chốt.
+    - Cuốn thị giác chọn bị sai: hỏi lại công cụ thị giác (tối đa 2 lần), ghi rõ các vị trí đã sai — 1 bước mỗi lần,
+      thay cho đọc hết kệ rồi thử mò (~15–25 bước).
+    - Còn sai: đọc tem mọi cuốn chưa xem rồi thử các mã còn lại, mã gần vị trí bánh hiện tại trước.
+    Lượt chạy thử đề ẩn #3 hết 315 giây (đường lui qua model), #4 hết 60 bước (đọc hết 6 cuốn rồi thử mò)."""
     books = _book_buttons(snapshot)
-    unseen = [k for k in sorted(books) if k not in seen]
-    if unseen:
-        if closer is not None:
-            return _click(closer, "đóng tấm cận cảnh để xem cuốn khác")
-        memory[_INSPECTED_KEY] = sorted({*(memory.get(_INSPECTED_KEY) or []), unseen[0]})
-        return _click(books[unseen[0]], f"xem cuốn vị trí {unseen[0]} để đọc mã tem")
-
-    tried = set(memory.get(_LOCK_TRIED_KEY) or []) | set(memory.get(_LOCK_FAILED_KEY) or [])
-    codes: list[str] = []
+    digit = re.sub(r"\D", "", str(memory.get("shelf_digit") or ""))[-1:]
+    if not books or not digit:
+        return None
+    pick = _vision_pick(memory, prompt)
+    tails: dict[str, str] = {}
     for c in memory.get("_stamp_candidates") or []:
-        tail = re.sub(r"\D", "", str((c or {}).get("code") or ""))[-2:]
-        code = digit + tail
-        if len(tail) == 2 and code not in tried and code not in codes:
-            codes.append(code)
+        if not isinstance(c, Mapping):
+            continue
+        tail = re.sub(r"\D", "", str(c.get("code") or ""))[-2:]
+        if len(tail) == 2 and str(c.get("slot") or ""):
+            tails.setdefault(str(c.get("slot")), tail)
+    failed = set(memory.get(_LOCK_FAILED_KEY) or [])
+    tried = set(memory.get(_LOCK_TRIED_KEY) or []) | failed
+
+    def code_of(slot: str) -> str:
+        return digit + tails[slot] if slot in tails else ""
+
+    if not failed:
+        code = code_of(pick) if pick else ""
+        return _go_try(code, snapshot, memory, f"mã từ tem cuốn vị trí {pick}") if code and code not in tried else None
+
+    seen = set(tails) | set(memory.get(_INSPECTED_KEY) or [])
+    unseen = [k for k in sorted(books) if k not in seen]
+    asked = [str(k) for k in memory.get(_RETRY_KEY) or []]  # các vị trí thị giác đã chọn mà sai, lúc hỏi lại
+    fresh = pick and pick not in asked and pick in books  # kết quả thị giác mới nhất chưa bị loại
+    if fresh:
+        if pick not in seen:
+            return _go_read(pick, books, snapshot, memory)
+        code = code_of(pick)
+        if code and code not in tried:
+            return _go_try(code, snapshot, memory, f"mã từ tem cuốn thị giác chọn (vị trí {pick})")
+    request = str(memory.get(_REQUEST_KEY) or "").strip()
+    # Hỏi lại thị giác (tối đa 2 lần) khi cuốn nó chọn đã sai; nó chọn lại cuốn đã loại thì thôi, chuyển sang đọc hết.
+    if fresh and request and len(asked) < _MAX_VISION_RETRIES and len(unseen) >= 2:
+        bad = sorted({k for k, t in tails.items() if digit + t in failed} | set(asked) | {pick})
+        memory[_RETRY_KEY] = [*asked, pick]
+        where = ", ".join(f"vị trí {k} (SLOT_{k})" for k in bad)
+        return {"type": "visual_triage_shelf", "reason": f"mã từ tem {where} không mở được khoá -> hỏi lại thị giác",
+                "query": f"{request}\nLƯU Ý: ấn bản ở {where} đã được kiểm tra và KHÔNG phải cuốn cần lấy. "
+                         "So lại từng tiêu chí trong mô tả (màu bìa, hình ở giữa, dấu niêm phong còn nguyên) và chọn "
+                         "cuốn khớp trong các vị trí còn lại."}
+    if unseen:
+        return _go_read(unseen[0], books, snapshot, memory)
+    codes = sorted({code_of(k) for k in tails} - tried - {""})
     if not codes:
         return None
-    if is_open:
-        shown = _wheels_shown(snapshot)
-        codes.sort(key=lambda c: _wheel_distance(shown, c))
-        memory[_LOCK_TARGET_KEY] = codes[0]
-        return _unlock_if_ready(snapshot, memory) or _spin_step(snapshot, memory) or {
-            "type": "set_lock_wheels", "code": codes[0], "reason": f"thử mã {codes[0]} từ tem đã đọc"}
-    memory[_LOCK_TARGET_KEY] = codes[0]
-    if closer is not None:
-        return _click(closer, "đóng tấm cận cảnh để mở hộp khoá")
-    if box is not None:
-        return _click(box, f"mở hộp khoá để thử mã {codes[0]}")
-    return None
+    shown = _wheels_shown(snapshot)
+    codes.sort(key=lambda c: (_wheel_distance(shown, c), c))
+    return _go_try(codes[0], snapshot, memory, f"thử mã {codes[0]} từ tem đã đọc")
 
 
 def _wheels_shown(snapshot: Snapshot) -> str:
@@ -322,6 +392,10 @@ def run_agent_step(
             return {"type": "request_handoff", "ref": item["ref"], "reason": "Chủ thẻ cần xác thực"}
 
     memory = ctx.get("memory")
+    if isinstance(memory, dict) and not ctx.get(_ROOM_RESET_KEY):
+        for key in _ROOM_SCOPED_KEYS:
+            memory.pop(key, None)
+        ctx[_ROOM_RESET_KEY] = True  # type: ignore[literal-required]
     if isinstance(memory, dict):
         if _lock_panel(snapshot, memory)[0] and not memory.get(_LOCK_BOX_KEY):
             _remember_lock_box(snapshot, memory)
@@ -330,9 +404,9 @@ def run_agent_step(
         ready = _unlock_if_ready(snapshot, memory) or _spin_step(snapshot, memory)
         if ready is not None:
             return ready
-        fallback = _lock_fallback(snapshot, memory)
-        if fallback is not None:
-            return fallback
+        auto = _lock_autopilot(snapshot, memory, str(ctx.get("compressed_prompt") or ""))
+        if auto is not None:
+            return auto
 
     used = int(ctx.get(_ROOM_CALLS_KEY) or 0)  # ctx được tạo mới cho mỗi phòng
     # Quầy Thu Ngân luôn là phòng CUỐI (engine bắt buộc room_order kết thúc bằng m3) -> không còn phòng nào phía
