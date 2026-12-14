@@ -127,6 +127,92 @@ def _candidates_note(memory: Mapping[str, Any]) -> str:
     return ", ".join(seen) if seen else "chưa có"
 
 
+_BOOK_BTN_RE = re.compile(r"vị trí\s*(\d)\b")
+_INSPECTED_KEY = "_inspected_slots"
+
+
+def _book_buttons(snapshot: Snapshot) -> dict[str, Mapping[str, Any]]:
+    """Nút chọn/rút sách trên kệ: tên có «vị trí k» (định dạng cố định của engine), ngoài nền phòng."""
+    found: dict[str, Mapping[str, Any]] = {}
+    for b in _buttons(snapshot):
+        name = canon(b.get("name"))
+        m = _BOOK_BTN_RE.search(name)
+        if m and not name.startswith("cất lại") and canon(b.get("region")) != "căn phòng":
+            found.setdefault(m.group(1), b)
+    return found
+
+
+def _spin_step(snapshot: Snapshot, memory: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Xoay MỘT nấc về mã đích theo chiều ngắn nhất (nút «tăng»/«giảm»), không gọi model.
+    Runtime chỉ xoay bằng «tăng» (tối đa 9 nấc/bánh, mỗi nấc 1 bước) — dễ hết 60 bước khi phải thử nhiều mã."""
+    target = str(memory.get(_LOCK_TARGET_KEY) or "")
+    tried = memory.get(_LOCK_TRIED_KEY) if isinstance(memory.get(_LOCK_TRIED_KEY), list) else []
+    if len(target) != 3 or not target.isdigit() or target in tried or not _lock_panel(snapshot, memory)[0]:
+        return None
+    shown = _wheels_shown(snapshot)
+    if len(shown) != 3:
+        return None
+    btns = {canon(b.get("name")): b for b in _buttons(snapshot)}
+    for i, (cur, want) in enumerate(zip(shown, target), 1):
+        if cur != want:
+            up = (int(want) - int(cur)) % 10
+            pick = btns.get(f"bánh số {i}: tăng") if up <= 5 else btns.get(f"bánh số {i}: giảm")
+            pick = pick or btns.get(f"bánh số {i}: tăng")
+            return _click(pick, f"xoay bánh số {i}: {cur} → {want}") if pick else None
+    return None
+
+
+def _wheel_distance(a: str, b: str) -> int:
+    return sum(min((int(x) - int(y)) % 10, (int(y) - int(x)) % 10) for x, y in zip(a, b)) if len(a) == len(b) == 3 else 99
+
+
+def _lock_fallback(snapshot: Snapshot, memory: dict[str, Any]) -> dict[str, Any] | None:
+    """Đường lui TẤT ĐỊNH sau khi ổ khoá báo sai (thị giác chọn nhầm sách): không gọi model.
+    1) Đọc mã tem của MỌI cuốn chưa xem (mở/đóng tấm cận cảnh, 2 bước/cuốn).
+    2) Mở hộp khoá một lần rồi thử lần lượt các mã <chữ số ngăn thẻ><2 số của tem>, mã gần vị trí bánh hiện tại
+       nhất trước; mở khoá sai thì ổ khoá vẫn mở nên xoay thẳng sang mã kế tiếp.
+    (Lượt chạy thử đề ẩn #3 hết 315 giây vì làm việc này qua model; runtime chỉ xoay bằng «tăng».)"""
+    if not memory.get(_LOCK_FAILED_KEY):
+        return None
+    digit = re.sub(r"\D", "", str(memory.get("shelf_digit") or ""))[-1:]
+    if not digit:
+        return None
+    is_open, _, box = _lock_panel(snapshot, memory)
+    closer = next((b for b in _buttons(snapshot) if canon(b.get("name")).startswith("cất lại")), None)
+
+    seen = {str((c or {}).get("slot")) for c in memory.get("_stamp_candidates") or []}
+    seen |= set(memory.get(_INSPECTED_KEY) or [])
+    books = _book_buttons(snapshot)
+    unseen = [k for k in sorted(books) if k not in seen]
+    if unseen:
+        if closer is not None:
+            return _click(closer, "đóng tấm cận cảnh để xem cuốn khác")
+        memory[_INSPECTED_KEY] = sorted({*(memory.get(_INSPECTED_KEY) or []), unseen[0]})
+        return _click(books[unseen[0]], f"xem cuốn vị trí {unseen[0]} để đọc mã tem")
+
+    tried = set(memory.get(_LOCK_TRIED_KEY) or []) | set(memory.get(_LOCK_FAILED_KEY) or [])
+    codes: list[str] = []
+    for c in memory.get("_stamp_candidates") or []:
+        tail = re.sub(r"\D", "", str((c or {}).get("code") or ""))[-2:]
+        code = digit + tail
+        if len(tail) == 2 and code not in tried and code not in codes:
+            codes.append(code)
+    if not codes:
+        return None
+    if is_open:
+        shown = _wheels_shown(snapshot)
+        codes.sort(key=lambda c: _wheel_distance(shown, c))
+        memory[_LOCK_TARGET_KEY] = codes[0]
+        return _unlock_if_ready(snapshot, memory) or _spin_step(snapshot, memory) or {
+            "type": "set_lock_wheels", "code": codes[0], "reason": f"thử mã {codes[0]} từ tem đã đọc"}
+    memory[_LOCK_TARGET_KEY] = codes[0]
+    if closer is not None:
+        return _click(closer, "đóng tấm cận cảnh để mở hộp khoá")
+    if box is not None:
+        return _click(box, f"mở hộp khoá để thử mã {codes[0]}")
+    return None
+
+
 def _wheels_shown(snapshot: Snapshot) -> str:
     text = str(snapshot.get("text") or "")
     labeled = sorted((int(k), v) for k, v in _WHEEL_LABEL_RE.findall(canon(text)))
@@ -162,7 +248,9 @@ def _route_lock_action(action: dict[str, Any], snapshot: Snapshot, memory: dict[
     if memory.get(_LOCK_TARGET_KEY) != code:
         memory[_LOCK_TARGET_KEY] = code
     is_open, _, box = _lock_panel(snapshot, memory)
-    if not is_open and box is not None:
+    if is_open:
+        return _unlock_if_ready(snapshot, memory) or _spin_step(snapshot, memory) or action
+    if box is not None:
         covered = any(canon(b.get("name")).startswith("cất lại") for b in _buttons(snapshot))
         if not covered and not memory.get(_LOCK_BOX_KEY):
             memory[_FORCED_BOX_KEY] = str(box.get("name") or "")
@@ -239,9 +327,12 @@ def run_agent_step(
             _remember_lock_box(snapshot, memory)
         _review_forced_box(snapshot, memory)
         _note_lock_failure(snapshot, memory)
-        ready = _unlock_if_ready(snapshot, memory)
+        ready = _unlock_if_ready(snapshot, memory) or _spin_step(snapshot, memory)
         if ready is not None:
             return ready
+        fallback = _lock_fallback(snapshot, memory)
+        if fallback is not None:
+            return fallback
 
     used = int(ctx.get(_ROOM_CALLS_KEY) or 0)  # ctx được tạo mới cho mỗi phòng
     # Quầy Thu Ngân luôn là phòng CUỐI (engine bắt buộc room_order kết thúc bằng m3) -> không còn phòng nào phía

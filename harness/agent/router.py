@@ -197,7 +197,7 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
             return _route(cheap, "low", context_id, visual, f"ngân sách còn thấp ({float(budget):.3f} USD) → model rẻ nhất")
         rich = not isinstance(budget, (int, float)) or float(budget) >= STRONG_MIN_BUDGET_USD
         stuck = int(ctx.get(ROOM_CALLS_KEY) or 0) >= STUCK_ROOM_CALLS  # type: ignore[arg-type]
-        if stuck and rich:
+        if stuck and rich and context_id != CTX_SHELF:  # Mục Lục kẹt vì thị giác, không vì suy luận; model chậm làm hết giờ
             return _route(MODEL_STRONG, "medium", context_id, visual,
                           f"phòng đang kẹt ({int(ctx.get(ROOM_CALLS_KEY) or 0)} lượt gọi) → nâng model mạnh")  # type: ignore[arg-type]
         if (failures >= 2 or upgrade) and rich:

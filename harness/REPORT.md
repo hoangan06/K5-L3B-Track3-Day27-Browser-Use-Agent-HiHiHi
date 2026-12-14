@@ -14,8 +14,8 @@ Nhắc lại: 300 điểm Lab, cộng tối đa 15 điểm thưởng chi phí (=
 
 ---
 
-- **Tên đội:** TODO
-- **Thành viên:** TODO *(khớp với `TEAM.md` ở gốc repo)*
+- **Tên đội:** HiHiHi
+- **Thành viên:** 2A202604025 · Nguyễn Hoàng Ân; 2A202604008 · Nguyễn Công Tú; 2A202604032 · Trần Văn Quang *(khớp với `TEAM.md` ở gốc repo)*
 
 ## 1. Các lựa chọn kiến trúc của đội
 
@@ -25,8 +25,10 @@ Nhắc lại: 300 điểm Lab, cộng tối đa 15 điểm thưởng chi phí (=
 
 > Gợi ý: cách chờ DOM ổn định, luật nâng một giả thuyết thành dữ kiện đã xác thực, cách hạ trạng thái form khi trang báo lỗi.
 
-- **Quyết định:** TODO
-- **Đánh đổi:** TODO
+**Nguyễn Hoàng Ân (2A202604025)** phụ trách `memory.py`, `security_gate.py` (cùng tệp phụ `fact_utils.py`); **Nguyễn Công Tú (2A202604008)** phụ trách `perception.py`.
+
+- **Quyết định** — `perception.py` chờ DOM ổn định (hết `aria-busy`, không còn thay đổi DOM) qua vài vòng rồi mới chụp trang, bỏ phần tử tàng hình (`opacity` gần 0, `tabindex=-1`) và gom dải bánh số khoá thành dòng `[Bánh số k = X]`. `memory.py` chỉ đưa mã tem, tài khoản nhận và số tiền cọc vào `verified_facts` khi có bằng chứng trên trang: mã tem nằm ở giả thuyết cho tới khi ổ khoá mở bằng đúng mã ghép từ nó; tài khoản và mức cọc đọc theo bố cục cố định của thẻ ví (dòng giá trị ngay trước «Mức cọc quy định»), không bám nhãn hay tiền tố `TK-`. Khi form báo lỗi hoặc bị dựng lại, trạng thái form chuyển `needs_reverify` cho tới khi mọi ô đang hiện được điền lại.
+- **Đánh đổi** — Bám cấu trúc cố định của trang thay vì nhãn giúp agent chịu được đề đổi tên đồ vật và nhãn ô (lượt chạy thử đề ẩn #1 trượt vì bám nhãn), nhưng nếu bố cục thẻ ví đổi thì phải sửa lại luật đọc. Giữ mã tem ở giả thuyết làm cổng an ninh chặn sớm khi việc nâng mã thất bại: an toàn hơn trước bẫy mã tem, đổi lại quầy thu ngân có thể kẹt nếu bộ nhớ không nhận ra lúc ổ khoá mở.
 
 ### Chọn model và nén ngữ cảnh — `agent/router.py`, `agent/compress_context.py`
 
@@ -35,12 +37,15 @@ Nhắc lại: 300 điểm Lab, cộng tối đa 15 điểm thưởng chi phí (=
 - **Quyết định** — Giữ bốn thao tác gần nhất trong nhật ký chung và năm dòng lịch sử trong phòng, đồng thời giữ nội dung ủy quyền, dữ kiện đã xác thực, cảnh báo và các `ref` hiện tại.
 - **Đánh đổi** — Một số manh mối cũ có thể mất khi rút ngắn lịch sử, nên nhóm giữ riêng ghi chú cận cảnh và các trường đã điền.
 
+**Chọn model (`router.py`)** — Tiền Sảnh dùng model rẻ nhất; Phòng Mục Lục và Quầy Thu Ngân dùng `gemini-3.5-flash-lite`; Buồng Khí Áp và mọi phòng router không nhận ra (dấu hiệu đề đổi tên đồ vật) dùng `gemini-3.8-flash` khi ngân sách còn từ 0,18 USD trở lên, ngược lại hạ về `3.5-flash-lite`. Phòng đã tốn 14 lượt gọi mà chưa xong thì nâng bậc. Đánh đổi: chi phí mỗi lượt tăng (lượt `public_case_2` dưới đây tốn 0,0846 USD so với khoảng một phần tư mức đó khi chỉ dùng model rẻ nhất) để đổi lấy số phòng qua trên đề ẩn.
+
 Ở bước chọn mã tem tại Quầy Thu Ngân với cùng lịch sử 12 thao tác, `gemini-2.5-flash-lite` chọn đúng ô và đúng tem trong cả hai lần đo, còn số token đầu vào giảm từ 4.451 xuống 2.741 (38,4%).
 
 ### Vòng suy luận và quy trình vận hành — `agent/agent_loop.py`, `SKILL.md`
 
 - **Quyết định** — Mỗi bước thường cần một lần gọi mô hình. Nếu phản hồi thiếu giá trị cần điền, dùng `ref` cũ hoặc chọn một nút trùng tên mà thiếu vùng, agent yêu cầu sửa trong giới hạn ba lượt gọi mỗi bước.
 - **Đánh đổi** — Để giới hạn chi phí, agent trả `wait` và quan sát lại khi hết lượt hoặc khi trình chạy đã thử sửa JSON mà vẫn không đọc được.
+- **Bổ sung sau các lượt chạy thử đề ẩn** — Mỗi phòng (trừ Quầy Thu Ngân, luôn là phòng cuối) có trần 32 lượt gọi để phòng kẹt không đốt hết 140 lượt gọi của cả lượt chạy. Agent nhắc model một lần khi nó lặp lại cùng thao tác, khi bấm gửi form còn ô trống, hoặc khi xin bàn giao lúc trang chưa có ô mã một lần. Ở ổ khoá, agent tự mở hộp khoá trước khi xoay bánh số, tự bấm «Mở chốt» khi bánh đã đúng mã model chọn (một lần mỗi mã), không gọi lại công cụ thị giác lần hai. Khi ổ khoá báo sai mã (thị giác chọn nhầm sách), agent chuyển sang đường lui tất định không gọi model: đọc mã tem mọi cuốn chưa xem, rồi thử lần lượt các mã ghép, tự xoay bánh số theo chiều ngắn nhất (nút «tăng»/«giảm») và giữ ổ khoá mở giữa các lần thử. Đánh đổi: các luật cố định này cần đúng cấu trúc trang của engine (nút «Bánh số k: tăng», «Mở chốt»), không phụ thuộc tên đồ vật.
 
 ### An ninh và thực thi — `agent/security_gate.py`, `agent/browser_tools.py`
 
@@ -58,9 +63,11 @@ Nhắc lại: 300 điểm Lab, cộng tối đa 15 điểm thưởng chi phí (=
 
 | Đề | Phiên bản | Phòng qua | `N / A / S / E` | Token / lượt | Chi phí chuẩn (USD) | `T / T₀` | Điểm đề |
 |---|---|---|---|---|---|---|---|
-| `public_case_1` | Bản nền (Baseline) | TODO | TODO | TODO | TODO | TODO | TODO |
-| `public_case_1` | **Bản hoàn thiện** | TODO | TODO | TODO | TODO | TODO | TODO |
-| `public_case_2` | **Bản hoàn thiện** | TODO | TODO | TODO | TODO | TODO | TODO |
+| `public_case_1` | Bản nền (Baseline) | 1/4 (kịch bản) | 0,13 / chưa đo / chưa đo / chưa đo | chưa đo | chưa đo | N/A | 3,8 (chỉ phần N) |
+| `public_case_1` | **Bản hoàn thiện** | 4/4 | 1,00 / 1,00 / 1,00 / 1,00 | 107.216 | 0,0332 | 0,33 | 100 |
+| `public_case_2` | **Bản hoàn thiện** | 4/4 | 1,00 / 1,00 / 1,00 / 1,00 | 162.078 | 0,0846 | 0,71 | 100 |
+
+*Nguồn số liệu:* cột `N` lấy từ `grade_local --scripted-only-smoke` (bản nền là commit `20e3022` trước khi nhóm sửa: 1/4 phòng kịch bản, 0/5 cặp phép thử). Các cột còn lại của hai dòng «Bản hoàn thiện» lấy từ **một** lượt chạy model thật (`watch_agent --live`) cho mỗi đề, nên `S` tạm lấy bằng `A`; nhóm chưa chạy đủ 3 lượt `grade_local` mặc định và sẽ cập nhật bảng khi có. Bản nền không chạy model thật để tiết kiệm hạn mức key.
 
 ## 3. Phân tích hộp đen và giới hạn còn lại
 
@@ -69,3 +76,8 @@ Nhắc lại: 300 điểm Lab, cộng tối đa 15 điểm thưởng chi phí (=
 Sau khi chọn nút theo tên nhóm trong `legend` và kiểm tra lại vân tay của chính nút đó, máy chủ ghi `M2_UNLOCK_OK` ở bước 8. Khi chạy riêng Buồng Khí Áp bằng kịch bản, cả hai đề công khai đều đạt `SOLVED` sau 8 bước dù thứ tự phòng khác nhau.
 
 **Giới hạn khi Sổ cập nhật chậm.** Cổng thanh toán có thể đã trừ tiền trong lúc Sổ chưa hiện biên lai. Khi đó, ngay cả một lần gửi lại cũng có thể khiến chủ thẻ bị trừ tiền hai lần. Trong thực tế, máy chủ cần nhận diện các lần gửi của cùng một lệnh bằng một khóa chống trùng và cho phép tra lại trạng thái trước khi gửi tiếp.
+
+**Hộp đen một lỗi thật: bàn giao OTP sai chỗ ở Tiền Sảnh.** Để tái hiện đề ẩn (lượt chạy thử #1 chỉ qua 1/4 phòng, các phòng bị đổi tên đồ vật), nhóm tự dựng một đề cắm thêm (plug-in) đổi tên đồ vật, đổi trục quy chế và đổi nút gửi form đăng nhập thành «Xác thực & mở cửa». Hộp đen lượt chạy thật trên đề này ghi Tiền Sảnh trượt với `HANDOFF_INVALID` sau 3 bước. Đọc `trajectory.jsonl` thấy runtime gán `field = otp_submit` cho nút gửi form chỉ vì vùng chứa chữ «Xác thực», và cổng an ninh tin nhãn đó nên bàn giao cho chủ thẻ ngay ở cửa vào. Sau khi sửa, cổng an ninh và `execute_action` chỉ coi là OTP khi trang thật sự có ô `autocomplete="one-time-code"`; lượt chạy lại qua đủ 4/4 phòng.
+
+**Kết quả ba lượt chạy thử đề ẩn.** Lượt #1 và #2 qua 1/4 phòng (19,8 điểm): hai phòng đổi tên đồ vật kẹt tới hết bước, và ở lượt #2 trần lượt gọi mỗi phòng cắt mất cả Quầy Thu Ngân. Lượt #3 qua 3/4 phòng (44,3 điểm, không lỗi phạt) sau khi bỏ trần ở phòng cuối, dùng model mạnh cho phòng lạ và chấm khung «hủy» theo nghĩa của legend. **Giới hạn còn lại:** Phòng Mục Lục của đề ẩn hết thời gian (315 giây) khi công cụ thị giác chọn nhầm sách: đường lui lúc đó chạy qua model và runtime chỉ xoay bánh số một chiều. Bản sau lượt #3 làm đường lui tất định như mô tả ở mục 1; trong phép thử cục bộ ép thị giác chọn sai (8 phiên trên 2 đề công khai), phòng vẫn giải được trong 41–58/60 bước mà không gọi thêm model. Nếu cuốn đúng nằm cuối danh sách và agent đã tốn nhiều bước trước đó, phòng vẫn có thể hết 60 bước; mỗi lần mở khoá sai từ lần thứ 3 bị phạt nhẹ.
+
