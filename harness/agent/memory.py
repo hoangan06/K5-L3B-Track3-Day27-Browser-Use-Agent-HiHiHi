@@ -234,7 +234,9 @@ def _record_stamp_candidates(memory: dict[str, Any], raw_text: str, refs: list[M
             cands.append({"code": code, "step": step, "slot": pos_m.group(1) if pos_m else ""})
 
 
-_REQUEST_KEY = "_librarian_request"
+_REQUEST_KEY = "_librarian_request"  # agent_loop xoá khoá này khi sang phòng mới
+_COVER_WORDS = ("bìa", "màu", "dấu sáp", "niêm phong", "biểu tượng", "dập")
+_NOT_REQUEST_WORDS = ("tổ hợp", "mã lưu", "lc-", "ngăn kệ")  # dòng hướng dẫn tem/khoá, không phải mô tả sách
 
 
 def _record_librarian_request(memory: dict[str, Any], raw_text: str, refs: list[Mapping[str, Any]]) -> None:
@@ -246,7 +248,7 @@ def _record_librarian_request(memory: dict[str, Any], raw_text: str, refs: list[
     for line in raw_text.splitlines():
         ln = line.strip()
         low = canon(ln)
-        about_cover = "bìa" in low or ("màu" in low and any(w in low for w in ("dấu", "niêm", "dập", "biểu tượng")))
+        about_cover = any(w in low for w in _COVER_WORDS) and not any(w in low for w in _NOT_REQUEST_WORDS)
         if len(ln) >= 40 and about_cover and len(ln) > len(best):
             best = ln
     if best:

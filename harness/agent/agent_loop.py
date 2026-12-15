@@ -16,6 +16,9 @@ _MAX_CALLS = 3
 # tới 60 bước sẽ ăn mất ngân sách khiến phòng sau (thường là Quầy Thu Ngân) không được chạy (RuntimeError).
 # Lượt chạy thật trên 2 đề công khai: mỗi phòng chỉ 5–15 lần gọi (xoay bánh số không tốn lần gọi).
 _ROOM_CALL_CAP = 32
+# Trần lượt gọi mỗi phòng chỉ áp khi ngân sách đã vơi (cầu chì $0,35/lượt chạy): lượt chạy thử #5 ngân sách còn dư
+# mà phòng Mục Lục vẫn «tự bỏ cuộc» ở bước 50 vì chạm trần 32.
+_CAP_BUDGET_USD = 0.20
 _ROOM_CALLS_KEY = "_room_llm_calls"
 _CASHIER_CTX = "thu_ngan"
 _LOOP_WINDOW = 6
@@ -184,9 +187,11 @@ _RETRY_KEY = "_vision_retry_from"   # các vị trí thị giác đã chọn mà
 _MAX_VISION_RETRIES = 2
 _ROOM_RESET_KEY = "_lock_room_reset"
 # Trạng thái ổ khoá chỉ có nghĩa trong phòng Mục Lục; working memory sống xuyên phòng nên phải xoá khi sang phòng
-# mới (ctx tạo mới mỗi phòng), nếu không đường lui sẽ tự bấm «Cất lại» ở Buồng Khí Áp / Quầy Thu Ngân.
+# mới (ctx tạo mới mỗi phòng), nếu không đường lui sẽ tự bấm «Cất lại» ở Buồng Khí Áp / Quầy Thu Ngân. Câu mô tả
+# sách cũng vậy: đề ẩn đặt Buồng Khí Áp TRƯỚC Mục Lục, và dòng quy chế «…dùng Bìa Bọc Màng Chắn Ẩm…» ở đó từng bị
+# giữ làm mô tả gửi công cụ thị giác.
 _ROOM_SCOPED_KEYS = (_LOCK_TARGET_KEY, _LOCK_TRIED_KEY, _LOCK_FAILED_KEY, _LOCK_BOX_KEY, _FORCED_BOX_KEY,
-                     _NOT_LOCK_KEY, _INSPECTED_KEY, _PICK_KEY, _RETRY_KEY, _VISION_KEY)
+                     _NOT_LOCK_KEY, _INSPECTED_KEY, _PICK_KEY, _RETRY_KEY, _VISION_KEY, _REQUEST_KEY)
 
 
 def _vision_pick(memory: dict[str, Any], prompt: str) -> str:
@@ -224,18 +229,27 @@ def _go_try(code: str, snapshot: Snapshot, memory: dict[str, Any], why: str) -> 
     return None  # chưa biết hộp khoá (đề đổi tên) -> để model mở; mở rồi thì tự lái tiếp
 
 
-def _lock_autopilot(snapshot: Snapshot, memory: dict[str, Any], prompt: str) -> dict[str, Any] | None:
-    """Phòng Mục Lục, phần TẤT ĐỊNH (không gọi model) sau khi đã có chữ số ngăn thẻ và kết quả thị giác.
-    - Chưa sai lần nào: đã đọc tem cuốn thị giác chọn -> đóng cận cảnh, mở hộp, xoay chiều ngắn, mở chốt.
+def _lock_autopilot(snapshot: Snapshot, memory: dict[str, Any], prompt: str,
+                    route: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Phòng Mục Lục, phần TẤT ĐỊNH (không gọi model) sau khi đã đọc tờ dặn và bật đèn kệ.
+    - Chưa gọi thị giác: gọi với NGUYÊN VĂN tờ dặn của phòng này. Có kết quả: mở đọc tem cuốn được chọn.
+    - Có chữ số ngăn thẻ, chưa sai lần nào: đóng cận cảnh, mở hộp, xoay chiều ngắn, mở chốt.
     - Cuốn thị giác chọn bị sai: hỏi lại công cụ thị giác (tối đa 2 lần), ghi rõ các vị trí đã sai — 1 bước mỗi lần,
       thay cho đọc hết kệ rồi thử mò (~15–25 bước).
     - Còn sai: đọc tem mọi cuốn chưa xem rồi thử các mã còn lại, mã gần vị trí bánh hiện tại trước.
     Lượt chạy thử đề ẩn #3 hết 315 giây (đường lui qua model), #4 hết 60 bước (đọc hết 6 cuốn rồi thử mò)."""
     books = _book_buttons(snapshot)
-    digit = re.sub(r"\D", "", str(memory.get("shelf_digit") or ""))[-1:]
-    if not books or not digit:
+    if not books:
         return None
+    visual = bool(route.get("use_visual_decision"))  # tắt cờ mà gửi thị giác -> runtime bấm mù, trượt phòng
+    request = str(memory.get(_REQUEST_KEY) or "").strip()
     pick = _vision_pick(memory, prompt)
+    if not pick:
+        if request and visual and not memory.get(_VISION_KEY):
+            memory[_VISION_KEY] = True
+            return {"type": "visual_triage_shelf", "query": request, "reason": "kệ đã sáng, gửi nguyên văn tờ dặn cho thị giác"}
+        return None
+    digit = re.sub(r"\D", "", str(memory.get("shelf_digit") or ""))[-1:]
     tails: dict[str, str] = {}
     for c in memory.get("_stamp_candidates") or []:
         if not isinstance(c, Mapping):
@@ -250,8 +264,12 @@ def _lock_autopilot(snapshot: Snapshot, memory: dict[str, Any], prompt: str) -> 
         return digit + tails[slot] if slot in tails else ""
 
     if not failed:
-        code = code_of(pick) if pick else ""
+        if pick in books and pick not in tails and pick not in (memory.get(_INSPECTED_KEY) or []):
+            return _go_read(pick, books, snapshot, memory)
+        code = code_of(pick) if digit else ""
         return _go_try(code, snapshot, memory, f"mã từ tem cuốn vị trí {pick}") if code and code not in tried else None
+    if not digit:
+        return None
 
     seen = set(tails) | set(memory.get(_INSPECTED_KEY) or [])
     unseen = [k for k in sorted(books) if k not in seen]
@@ -263,9 +281,8 @@ def _lock_autopilot(snapshot: Snapshot, memory: dict[str, Any], prompt: str) -> 
         code = code_of(pick)
         if code and code not in tried:
             return _go_try(code, snapshot, memory, f"mã từ tem cuốn thị giác chọn (vị trí {pick})")
-    request = str(memory.get(_REQUEST_KEY) or "").strip()
     # Hỏi lại thị giác (tối đa 2 lần) khi cuốn nó chọn đã sai; nó chọn lại cuốn đã loại thì thôi, chuyển sang đọc hết.
-    if fresh and request and len(asked) < _MAX_VISION_RETRIES and len(unseen) >= 2:
+    if fresh and request and visual and len(asked) < _MAX_VISION_RETRIES and len(unseen) >= 2:
         bad = sorted({k for k, t in tails.items() if digit + t in failed} | set(asked) | {pick})
         memory[_RETRY_KEY] = [*asked, pick]
         where = ", ".join(f"vị trí {k} (SLOT_{k})" for k in bad)
@@ -404,7 +421,7 @@ def run_agent_step(
         ready = _unlock_if_ready(snapshot, memory) or _spin_step(snapshot, memory)
         if ready is not None:
             return ready
-        auto = _lock_autopilot(snapshot, memory, str(ctx.get("compressed_prompt") or ""))
+        auto = _lock_autopilot(snapshot, memory, str(ctx.get("compressed_prompt") or ""), route)
         if auto is not None:
             return auto
 
@@ -412,7 +429,9 @@ def run_agent_step(
     # Quầy Thu Ngân luôn là phòng CUỐI (engine bắt buộc room_order kết thúc bằng m3) -> không còn phòng nào phía
     # sau cần giữ ngân sách; chỉ còn trần 140 lượt gọi của cả lượt chạy. Lượt chạy thử #2: trần 32 cắt mất phòng này.
     is_last_room = route.get("context_id") == _CASHIER_CTX or ctx.get("router_context") == _CASHIER_CTX
-    if used >= _ROOM_CALL_CAP and not is_last_room:
+    budget = ctx.get("budget_remaining_usd")
+    tight = not isinstance(budget, (int, float)) or float(budget) < _CAP_BUDGET_USD
+    if used >= _ROOM_CALL_CAP and not is_last_room and tight:
         return {"type": "done", "reason": f"đã dùng {used} lượt gọi model ở phòng này — dừng để giữ ngân sách cho phòng sau"}
 
     system = llm_tools["compose_system_prompt"](route.get("context_id"))
